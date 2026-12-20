@@ -5,10 +5,17 @@ services:
       - "8080:8080"
     environment:
       DATABASE_URL: "postgresql://catshop:${POSTGRES_PASSWORD}@db:5432/catshop"
+      # The partner's address is configuration: point it at the stub here, the real API elsewhere.
+      PARTNER_URL: "http://partner:8080"
+      PARTNER_TIMEOUT: "2"
       PYTHONUNBUFFERED: "1"
     depends_on:
       db:
         condition: service_healthy
+    # The only service on more than one network, so the only path between the host,
+    # the database and the partner. frontend is the one network with a gateway:
+    # it carries the published port.
+    networks: [frontend, backend, partnernet]
 
   db:
     image: postgres:16
@@ -24,6 +31,26 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+    networks: [backend]
+
+  # Stands in for the third-party catalog API we do not own. WireMock replays
+  # ./partner/mappings, including the failures the real partner never gives on request.
+  partner:
+    image: wiremock/wiremock:3.6.0
+    command: ["--disable-banner", "--verbose"]
+    volumes:
+      - ./partner/mappings:/home/wiremock/mappings:ro
+    networks: [partnernet]
 
 volumes:
   pgdata:
+
+networks:
+  # User-defined bridge: Docker's embedded DNS resolves service names; it has a gateway out.
+  frontend:
+  # internal: true gives the network no gateway: members reach each other, nothing else.
+  backend:
+    internal: true
+  # Separate from backend, so the partner and the database cannot see each other.
+  partnernet:
+    internal: true
