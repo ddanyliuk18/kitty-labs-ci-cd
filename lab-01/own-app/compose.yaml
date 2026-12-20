@@ -1,0 +1,63 @@
+# StudyRoom server + PostgreSQL — Lab 1 bonus, section 3.
+#   cp .env.example .env && docker compose up -d --build app
+# A fixed project name keeps this stack's containers, volumes and networks apart from
+# the Catshop stack in ../ (project "lab-01").
+name: studyroom-lab01
+
+services:
+  app:
+    build: .
+    image: studyroom-server:lab01
+    ports:
+      - "${HTTP_PORT:-8080}:${HTTP_PORT:-8080}"
+      - "${TCP_PORT:-25045}:${TCP_PORT:-25045}"
+      # The server tells clients its UDP port in RoomJoined, so the published port must be
+      # the same number as the one inside the container.
+      - "${UDP_PORT:-25046}:${UDP_PORT:-25046}/udp"
+    environment:
+      HTTP_PORT: "${HTTP_PORT:-8080}"
+      TCP_PORT: "${TCP_PORT:-25045}"
+      UDP_PORT: "${UDP_PORT:-25046}"
+      DATA_DIR: /data
+      DEFAULT_TRACKS_DIR: /app/tracks
+      DATABASE_URL: "postgresql://studyroom:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/studyroom"
+      DB_RETRIES: "${DB_RETRIES:-30}"
+    volumes:
+      - audio:/data            # the uploaded mp3 files
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # /ready, not /health: "healthy" here means the library is loaded and the database answers.
+      # bash's /dev/tcp needs no curl in the runtime image.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/$${HTTP_PORT} && printf 'GET /ready HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    networks: [frontend, backend]
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: studyroom
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: studyroom
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # the track metadata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    # No ports: nothing outside this stack connects to the database.
+    networks: [backend]
+
+volumes:
+  pgdata:
+  audio:
+
+networks:
+  frontend:            # carries the published ports
+  backend:
+    internal: true     # app <-> db only; no route to the internet

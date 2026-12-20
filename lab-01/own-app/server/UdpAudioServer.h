@@ -36,6 +36,15 @@ public:
 
   uint16_t addTrack(const std::string &file_path);
 
+  // Lab 1: decode without registering; nullptr (logged) instead of an exception.
+  std::shared_ptr<Track> loadTrack(const std::string &file_path);
+  // Lab 1: register under a given id (0 = next free in-memory id). `listed` puts it in
+  // ListTracks. Returns the id, or 0 if that id is already taken.
+  uint16_t registerTrack(std::shared_ptr<Track> track, uint16_t id, bool listed);
+  // Lab 1: was called from the constructor; now Server calls it once HTTP is up.
+  void loadDefaultTracks();
+  size_t trackCount() const;
+
   void startStreaming(uint16_t room_id);
 
   void stopStreaming();
@@ -52,7 +61,6 @@ public:
 private:
   void receiveLoop();
   void schedulerLoop();
-  void loadDefaultTracks();
   std::shared_ptr<Track> prepareTrack(const std::string &file_path);
   std::optional<VoiceRoutingResult>
   handleVoicePacket(const std::vector<uint8_t> &buffer, size_t bytes,
@@ -75,4 +83,5 @@ private:
   std::thread scheduler_thread_;
 
   std::unordered_set<uint16_t> default_track_ids_;
+  std::unordered_set<uint16_t> library_track_ids_;  // Lab 1: persisted uploads, listed too
 };

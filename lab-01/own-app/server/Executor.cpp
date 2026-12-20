@@ -1,6 +1,7 @@
 #include "Executor.h"
 #include "RoomManager.h"
 #include "PacketBuilder.h"
+#include "AppConfig.h"
 
 #include <iostream>
 #include <chrono>
@@ -76,7 +77,8 @@ std::vector<uint8_t> Executor::handle_join_room(User& user, const std::vector<ui
 
     RoomJoinedHeader rj_header;
     rj_header.room_id = boost::endian::native_to_big(parsed->room_id);
-    rj_header.udp_port = boost::endian::native_to_big(static_cast<uint16_t>(UDP_SERVER_PORT));
+    // Lab 1: the configured port, since the client sends its UDP audio wherever this says.
+    rj_header.udp_port = boost::endian::native_to_big(app_config().udp_port);
     rj_header.track_id = boost::endian::native_to_big(room_manager.get_current_track_id(parsed->room_id));
     rj_header.track_position_ms = boost::endian::native_to_big(room_manager.get_current_position(parsed->room_id));
     rj_header.user_count = static_cast<uint8_t>(users_in_room.size());
@@ -180,7 +182,9 @@ std::vector<uint8_t> Executor::handle_upload_begin(User& user, const std::vector
         return PacketBuilder::error(StatusCode::Unknown);
     }
 
-    std::string dir = "uploads/room_" + std::to_string(parsed->room_id);
+    // Lab 1: under DATA_DIR (a volume in Compose), not wherever the process was started.
+    std::string dir =
+        (app_config().uploads_dir() / ("room_" + std::to_string(parsed->room_id))).string();
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (ec) {

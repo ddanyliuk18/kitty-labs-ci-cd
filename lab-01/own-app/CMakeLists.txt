@@ -18,6 +18,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_TESTING "Build tests" OFF)
 option(USE_FETCHCONTENT_DEPS "Download dependencies with FetchContent when system packages are unavailable" ON)
+# Lab 1: the server image needs neither the desktop client nor its audio/UI libraries.
+# This copy of the project does not include client/ (see README); the original repo does.
+option(BUILD_CLIENT "Build the desktop client (PortAudio, FTXUI)" OFF)
+if(BUILD_CLIENT AND NOT EXISTS "${CMAKE_SOURCE_DIR}/client/CMakeLists.txt")
+    message(FATAL_ERROR "BUILD_CLIENT=ON but client/ is not part of this copy. Build the client from the original repository.")
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -130,21 +136,23 @@ endfunction()
 # Opus — audio codec, used by server (encoder) and client (decoder)
 fetch_or_find_dependency(opus Opus https://github.com/xiph/opus.git v1.5.2)
 
-# PortAudio — audio playback, used by client
-fetch_or_find_dependency(portaudio portaudio https://github.com/PortAudio/portaudio.git v19.7.0)
-
 set(OPUS_TARGET opus)
 if(TARGET PkgConfig::OPUS)
     set(OPUS_TARGET PkgConfig::OPUS)
 endif()
 
+if(BUILD_CLIENT)
+# PortAudio — audio playback, used by client
+fetch_or_find_dependency(portaudio portaudio https://github.com/PortAudio/portaudio.git v19.7.0)
+
 set(PORTAUDIO_TARGET portaudio)
 if(TARGET PkgConfig::PORTAUDIO)
     set(PORTAUDIO_TARGET PkgConfig::PORTAUDIO)
 endif()
+endif()
 
 # FTXUI — terminal UI, used by client
-if(NOT TARGET ftxui::component)
+if(BUILD_CLIENT AND NOT TARGET ftxui::component)
     set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
     set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -158,7 +166,9 @@ endif()
 # --- Targets ---
 
 add_subdirectory(server)
-add_subdirectory(client)
+if(BUILD_CLIENT)
+    add_subdirectory(client)
+endif()
 
 # -- For Clients ---
 
@@ -170,6 +180,8 @@ endif()
 # --- Tests ---
 
 if(BUILD_TESTING)
+    # Lab 1: prefer an installed GoogleTest (the image's test stage), download otherwise.
+    find_package(GTest QUIET)
     if(NOT TARGET GTest::gtest)
         FetchContent_Declare(googletest
             GIT_REPOSITORY https://github.com/google/googletest.git

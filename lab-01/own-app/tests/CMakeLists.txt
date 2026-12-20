@@ -12,6 +12,7 @@ add_executable(tests
     ${CMAKE_SOURCE_DIR}/server/PacketBuilder.cpp
     ${CMAKE_SOURCE_DIR}/server/RoomManager.cpp
     ${CMAKE_SOURCE_DIR}/server/UserManager.cpp
+    ${CMAKE_SOURCE_DIR}/server/AppConfig.cpp
     ${CMAKE_SOURCE_DIR}/boost_throw_exception_compat.cpp
 )
 
@@ -36,6 +37,8 @@ endif()
 include(GoogleTest)
 gtest_discover_tests(tests)
 
+# Lab 1: the client UI tests need client/ and FTXUI, which this copy leaves out.
+if(BUILD_CLIENT)
 add_executable(client_ui_tests
     main.cpp
     test_lobby_screen.cpp
@@ -70,3 +73,4 @@ if(WIN32)
 endif()
 
 gtest_discover_tests(client_ui_tests)
+endif()

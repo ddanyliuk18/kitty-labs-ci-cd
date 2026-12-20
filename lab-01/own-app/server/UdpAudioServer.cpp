@@ -1,4 +1,5 @@
 #include "UdpAudioServer.h"
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -9,7 +10,39 @@ UdpAudioServer::UdpAudioServer(unsigned short udp_port,
                                std::filesystem::path resource_dir)
     : room_manager_(room_manager), udp_socket_(udp_port),
       resource_dir_(std::move(resource_dir)) {
-    loadDefaultTracks();
+    // Lab 1: loadDefaultTracks() is now called by Server after the HTTP probe is up.
+}
+
+std::shared_ptr<Track> UdpAudioServer::loadTrack(const std::string &file_path) {
+  try {
+    return prepareTrack(file_path);
+  } catch (const std::exception &e) {
+    // A client can upload any bytes: a bad file must fail the upload, not the server.
+    std::cerr << "Track rejected: " << e.what() << "\n";
+    return nullptr;
+  }
+}
+
+uint16_t UdpAudioServer::registerTrack(std::shared_ptr<Track> track, uint16_t id,
+                                       bool listed) {
+  std::lock_guard<std::mutex> lock(tracks_mutex_);
+  if (id == 0) {
+    id = next_track_id_++;
+  } else if (tracks_.count(id) != 0) {
+    std::cerr << "Track id " << id << " already registered: " << track->path << "\n";
+    return 0;
+  }
+  track->id = id;
+  tracks_[id] = std::move(track);
+  if (listed) {
+    library_track_ids_.insert(id);
+  }
+  return id;
+}
+
+size_t UdpAudioServer::trackCount() const {
+  std::lock_guard<std::mutex> lock(tracks_mutex_);
+  return tracks_.size();
 }
 
 uint16_t UdpAudioServer::addTrack(const std::string &file_path) {
@@ -261,7 +294,8 @@ std::vector<TrackListEntry> UdpAudioServer::getTrackList() const {
   std::lock_guard<std::mutex> lock(tracks_mutex_);
   std::vector<TrackListEntry> result;
   for (const auto& [id, track] : tracks_) {
-    if (default_track_ids_.find(id) == default_track_ids_.end()) {
+    if (default_track_ids_.find(id) == default_track_ids_.end() &&
+        library_track_ids_.find(id) == library_track_ids_.end()) {
       continue;  // пропускаємо завантажені через upload
     }
     TrackListEntry element{};
@@ -285,17 +319,30 @@ void UdpAudioServer::loadDefaultTracks() {
     return;
   }
 
+  // Lab 1: sorted, so the default tracks get the same ids (1, 2, 3...) on every start.
+  // directory_iterator order is unspecified. Persisted uploads start at id 1000.
+  std::vector<fs::path> files;
   for (const auto& entry : fs::directory_iterator(resource_dir_)) {
     if (!entry.is_regular_file()) continue;
     if (entry.path().extension() != ".mp3") continue;
+    files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  if (files.size() > 999) {
+    std::cerr << "Only the first 999 default tracks are loaded (ids 1000+ belong to uploads)\n";
+    files.resize(999);
+  }
 
-    uint16_t track_id = addTrack(entry.path().string());
+  for (const auto& path : files) {
+    auto track = loadTrack(path.string());
+    uint16_t track_id = track ? registerTrack(track, 0, false) : 0;
     if (track_id != 0) {
+      std::lock_guard<std::mutex> lock(tracks_mutex_);
       default_track_ids_.insert(track_id);
-      std::cout << "Default track loaded: " << entry.path().filename()
+      std::cout << "Default track loaded: " << path.filename()
                  << " (id=" << track_id << ")\n";
     } else {
-      std::cerr << "Failed to load default track: " << entry.path() << "\n";
+      std::cerr << "Failed to load default track: " << path << "\n";
     }
   }
 }
