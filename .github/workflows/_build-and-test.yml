@@ -28,14 +28,18 @@ on:
       cache_namespace:
         description: Prefix of every cache key and scope. Bump it to get a cold run without deleting anything.
         type: string
-        default: lab03-v1
+        # v1 holds the first attempt's caches, including the pip key that had no Python
+        # version in it. v2 starts clean: its first run is the measured cold run.
+        default: lab03-v2
     outputs:
       digest:
         description: sha256 digest of the pushed image. Empty when nothing was pushed.
         value: ${{ jobs.image.outputs.digest }}
       ref:
         description: The image by digest, image@sha256:... This is what QA pulls.
-        value: ${{ jobs.image.outputs.image_ref }}
+        # Must name the job output exactly. A wrong name here is not an error: the
+        # caller just receives "" (run 50882423801 was given image '' this way).
+        value: ${{ jobs.image.outputs.ref }}
       tag:
         description: The unique tag the image was also pushed under.
         value: ${{ jobs.image.outputs.tag }}
@@ -55,17 +59,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The dependency cache: the wheels pip downloaded, not an installed environment.
-      #   key           exact: same namespace, same OS, same requirements files
+      #   key           exact: namespace, OS, Python version, requirements files
       #   restore-keys  the prefix: when a requirements file changes, the newest entry
-      #                 under the prefix is restored, and pip downloads only what changed
+      #                 for this Python is restored, and pip downloads only what changed
+      #
+      # The Python version is in the key because the wheels depend on it
+      # (psycopg_binary-…-cp312 is not cp313). The first attempt left it out, and both
+      # callers shared one key: 3.13 saved its wheels first, 3.12 was refused the save,
+      # and on every later run 3.12 got an "exact hit" and downloaded its 4.2 MB wheel
+      # anyway (runs 50882423801 and 50882891069).
       - name: Cache pip downloads
         id: pip-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pip
-          key: ${{ inputs.cache_namespace }}-pip-${{ runner.os }}-${{ hashFiles('lab-03/requirements.txt', 'lab-03/requirements-dev.txt') }}
+          key: ${{ inputs.cache_namespace }}-pip-${{ runner.os }}-py${{ inputs.python_version }}-${{ hashFiles('lab-03/requirements.txt', 'lab-03/requirements-dev.txt') }}
           restore-keys: |
-            ${{ inputs.cache_namespace }}-pip-${{ runner.os }}-
+            ${{ inputs.cache_namespace }}-pip-${{ runner.os }}-py${{ inputs.python_version }}-
 
       - name: Python and the suite's dependencies
         uses: ./.github/actions/python-deps

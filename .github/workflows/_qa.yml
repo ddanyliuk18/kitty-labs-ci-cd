@@ -68,6 +68,7 @@ jobs:
           docker image inspect "$QA_IMAGE" --format 'pulled {{index .RepoDigests 0}}'
 
       - name: Stand the stack up
+        id: up
         run: docker compose -f lab-03/qa/compose.qa.yaml up -d --wait --wait-timeout 120 --pull never
 
       - name: Python for the suite
@@ -79,13 +80,17 @@ jobs:
       - name: Run the QA suite
         run: python -m pytest lab-03/qa -q -rA --junitxml=qa-report/${{ matrix.row }}.xml
 
+      # Both run whenever the stack was started, green or red, and only then. When an
+      # earlier step stopped the job, there is no stack, no checkout, and no QA_IMAGE
+      # for compose to read, and a bare always() made these two fail on top of the real
+      # error (run 50882423801).
       - name: The stack's logs, when something went red
-        if: failure()
+        if: failure() && steps.up.outcome != 'skipped'
         run: docker compose -f lab-03/qa/compose.qa.yaml logs --no-color
 
-      # always(): a red suite must not leave the stack running behind it
+      # a red suite must not leave the stack running behind it
       - name: Tear the stack down
-        if: always()
+        if: always() && steps.up.outcome != 'skipped'
         run: docker compose -f lab-03/qa/compose.qa.yaml down -v --remove-orphans
 
       - name: Keep the report

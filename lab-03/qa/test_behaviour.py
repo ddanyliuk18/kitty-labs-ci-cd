@@ -26,9 +26,10 @@ def test_ready_reports_the_postgres_store():
 
 
 def test_a_burst_of_visits_loses_none():
-    # The regression case. See REGRESSION.md: 50 simultaneous visits against the file
-    # store lost 47 to 54 of them and moved the counter backwards. In Postgres every
-    # visit is a row, so the total must come out exact.
+    # The regression case. See REGRESSION.md: against the file store, 50 simultaneous
+    # visits on a counter holding 20 left it at 2 to 7 instead of 71, so it lost the
+    # burst AND the visits it already held. In Postgres every visit is a row, so the
+    # total must come out exact.
     n = 30
     before = requests.get(f"{BASE}/visits", timeout=10).json()["visits"]
     start = Barrier(n)
@@ -43,7 +44,9 @@ def test_a_burst_of_visits_loses_none():
         list(pool.map(visit, range(n)))
 
     after = requests.get(f"{BASE}/visits", timeout=10).json()["visits"]
-    assert after == before + n + 1, f"{before + n + 1 - after} visit(s) lost in a burst of {n}"
+    assert after == before + n + 1, (
+        f"counter at {after} after a burst of {n} on {before}; expected {before + n + 1}"
+    )
 
 
 def test_price_failure_names_the_cause():

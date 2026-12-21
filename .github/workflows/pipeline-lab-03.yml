@@ -63,10 +63,12 @@ jobs:
     uses: ./.github/workflows/_build-and-test.yml
     with:
       python_version: "3.13"
-    # A ceiling, not a grant. The called file contains the image job, which asks for
-    # packages: write, and a ceiling below what any job in that file asks for is refused
-    # when the run starts, even though build_image is false and that job is skipped.
-    # The test job itself runs with contents: read, the called file's own default.
+    # A ceiling, not a grant. A called workflow may only narrow what the caller allows,
+    # and GitHub refuses a nested job that asks for more ("The nested job ... is
+    # requesting ..., but is only allowed ..."). The called file's image job asks for
+    # packages: write. Whether a job skipped by build_image: false is exempt was not
+    # tested here, so the ceiling matches it. The test job itself runs with
+    # contents: read, the called file's own default.
     permissions:
       contents: read
       packages: write
