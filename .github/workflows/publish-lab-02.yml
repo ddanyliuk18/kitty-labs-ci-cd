@@ -246,12 +246,18 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # No second build: the manifest GHCR already holds is copied, so both registries
-      # serve the same bytes under the same digest.
+      # No second build: the manifest GHCR already holds is copied. By default imagetools
+      # wraps a single manifest in a new OCI index, so the Docker Hub tag got a digest of
+      # its own (run 50714072051). --prefer-index=false pushes the manifest as it is, and
+      # the last line proves the tag on Docker Hub resolves to the very digest GHCR has.
       - name: Copy the published manifest to Docker Hub
         env:
           SRC: ghcr.io/ddanyliuk18/catshop-lab02@${{ needs.publish.outputs.digest }}
           DST: docker.io/${{ vars.DOCKERHUB_USERNAME }}/catshop-lab02:${{ needs.publish.outputs.tag }}
+          WANT: ${{ needs.publish.outputs.digest }}
         run: |
-          docker buildx imagetools create --tag "$DST" "$SRC"
-          docker buildx imagetools inspect "$DST"
+          docker buildx imagetools create --prefer-index=false --tag "$DST" "$SRC"
+          got=$(docker buildx imagetools inspect "$DST" --format '{{.Manifest.Digest}}')
+          echo "GHCR: $WANT"
+          echo "Hub:  $got"
+          test "$got" = "$WANT"
