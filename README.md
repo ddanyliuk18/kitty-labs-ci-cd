@@ -6,22 +6,29 @@ portfolio: a commit history that shows an application going from a laptop to pro
 A folder appears when its lab is announced. Each one arrives with the application and its fixtures
 already in it — what is **missing** from a lab folder is the work, and that is what you write.
 
-| Folder | What it is | Due |
-|---|---|---|
-| `lab-01/` | containers and the image | **Thu 12 Nov** |
-| `lab-02/` | test, build, publish | **Thu 19 Nov** |
-| `lab-03/` | a pipeline that does not repeat itself | Thu 26 Nov |
-| `lab-04/` | infrastructure as code, and a load balancer | Thu 3 Dec |
-| `lab-05/` | three environments, no secrets in Git | Thu 10 Dec |
-| `lab-06/` | observability | Thu 17 Dec |
-| `lab-07/` | into the cluster | Sun 20 Dec |
-| the final | — announced separately | Sun 20 Dec |
+| Folder | What it is | Due | Points |
+|---|---|---|---|
+| `lab-01/` | containers and the image | **Thu 12 Nov** | 10 |
+| `lab-02/` | test, build, publish | **Wed 25 Nov** | 10 |
+| `lab-03/` | a pipeline that does not repeat itself | **Wed 2 Dec** | 10 |
+| `lab-04/` | infrastructure as code, on the course server | **Fri 12 Dec** | 10 |
+| `lab-05/` | two environments, one artifact | **Wed 16 Dec** | 10 |
+| `lab-06/` | make it say how it is doing | **Fri 18 Dec** | 10 |
+| `lab-06/` **· the milestone** | the six labs, read as one thing | **Fri 18 Dec** | **40** |
+| | | | **100** |
 
-All deadlines 23:59 Kyiv. Later titles may shift as the course goes; the dates will not.
+All deadlines 23:59 Kyiv. Titles and dates can both move while the course is running; this
+table is the one that is right, and each lab's own `ASSIGNMENT.md` repeats it.
 
-**Lab 2 opens in three parts.** Sections 1 and 2 are live now; section 3 — the published image —
-opens Thu 5 Nov, once the registry has been taught. The check for it exists from the start and is
-simply red until you do the work, like every other check here.
+**There is no separate final.** Lab 6 is the milestone project: 10 points as a lab, and 40 more for
+what the other five already built — one pipeline that goes from a commit to two running
+environments, the answers you wrote in six pull requests, and the setup judged as a whole. It asks
+for no new work. `lab-06/ASSIGNMENT.md` section 3 is the whole rubric, and it is worth reading in
+week one rather than in the last week, because almost everything it scores is something you either
+did or did not do along the way.
+
+**Bonuses are on top.** Every lab carries them, none of them can cost you marks, and across six labs
+they are the cheapest points available.
 
 **Labs overlap.** An earlier one is still open when the next appears — that is slack for a bad week,
 not extra work. The content is serial, so putting one off blocks the next.

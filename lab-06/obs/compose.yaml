@@ -1,0 +1,51 @@
+# A whole observability platform, on your laptop. Bring it up, point it at your
+# own application, and you can see exactly what the course platform sees — with
+# a Grafana on top of it, which the course platform does not have.
+#
+#   docker compose up
+#   open http://localhost:3000/        Grafana, no login
+#   open http://localhost:8428/vmui/   the same query window the course gives you
+#
+# It scrapes whatever is in scrape.yml. By default that is a copy of your app
+# running on this machine, because this is for iterating locally: change a
+# bucket boundary, restart, and see the effect in seconds instead of waiting on
+# a pipeline.
+name: lab06-obs
+
+services:
+  # The same VictoriaMetrics the course runs, same version, one process doing
+  # storage, scraping and the query API.
+  platform:
+    image: victoriametrics/victoria-metrics:v1.157.0
+    command:
+      - -promscrape.config=/etc/vm/scrape.yml
+      - -storageDataPath=/vm
+      - -retentionPeriod=7d
+      # The course platform uses 30s for both, because it scrapes 102 targets.
+      # Here you are watching one application and want the feedback loop short.
+      #
+      # latencyOffset withholds the newest data from instant queries so a
+      # scrape still in flight is never read as a dip to zero. Its DEFAULT IS
+      # 30s: leave it and everything you do takes half a minute to appear,
+      # which is the single most common "my metrics are broken" that is not
+      # broken. The rule is latencyOffset >= scrape_interval.
+      - -search.latencyOffset=5s
+    volumes:
+      - ./scrape.yml:/etc/vm/scrape.yml:ro
+    ports: ["8428:8428"]
+
+  # What the course platform deliberately does not run, so that you can see
+  # what it costs and what it buys. vmui answers questions; a dashboard answers
+  # them repeatedly, to someone who did not write the query.
+  grafana:
+    image: grafana/grafana:11.4.0
+    depends_on: [platform]
+    environment:
+      # A laptop, for an afternoon. Do not copy these two lines anywhere else.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: light
+    volumes:
+      - ./grafana:/etc/grafana/provisioning/datasources:ro
+    ports: ["3000:3000"]

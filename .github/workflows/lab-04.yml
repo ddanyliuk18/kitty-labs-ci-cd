@@ -1,0 +1,86 @@
+# Lab 4 — declare the place, do not click it.
+#
+# This file is BOTH your pipeline and your grade, which is the point of the lab:
+# the same run that proves who it is, plans, applies and probes your stack is the
+# run the mark is read off. There is no separate grader to satisfy.
+#
+# `deploy` is the required pair — the stack applies, and a second plan is empty.
+# `section · config` reads your files and needs no server, so it answers in
+# seconds even when the course box is busy. Drift is a bonus inside `deploy`:
+# it reports and can never cost you a mark.
+name: lab 4
+
+on:
+  push:
+    branches: [main]
+    paths: ["lab-04/**", ".github/workflows/lab-04.yml"]
+  pull_request:
+    paths: ["lab-04/**", ".github/workflows/lab-04.yml"]
+  # Run it by hand, from any branch. Actions -> lab 4 -> Run workflow, and the
+  # branch dropdown is a real choice: a manual run APPLIES from whatever branch
+  # you picked. Your space is collected after 48 idle hours and this rebuilds
+  # it; it is also how you try a branch for real, because a plan cannot tell you
+  # whether nginx actually routes.
+  #
+  # GitHub only lists a workflow under "Run workflow" if the file exists on your
+  # DEFAULT branch, so this file has to reach main once. After that you can
+  # dispatch it against any branch.
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "apply = build it - plan = only say what would change"
+        type: choice
+        options: [apply, plan]
+        default: apply
+      reset:
+        description: "clear my space first (only if you deployed lab 4 before 9 Dec)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write           # without this there is no token and no certificate
+
+jobs:
+  deploy:
+    uses: kse-ci-cd-basics-course/catshop-grader/.github/workflows/lab-04-deploy.yml@v1
+    with:
+      # Where the Terraform is, and what the state is called. The state name is
+      # yours to choose; it is the last segment of the address your state lives
+      # at, and lab 5 picks three of them.
+      path: lab-04
+      state_name: lab-04
+
+      # The two halves of the backend's credential, and they are not alike.
+      #
+      # `tf_http_username` is a LABEL. Basic auth has a field for a username,
+      # the `http` backend fills it in, and this server reads it and throws it
+      # away. Putting `oidc` there says what kind of credential the password is.
+      #
+      # The password is the whole credential, and it is NOT here, because a
+      # token does not belong in a file: `with:` values are not masked and are
+      # readable from the run's parameters. It is minted inside the job that
+      # uses it, from GitHub, with this audience —
+      state_audience: catshop-tfstate
+      tf_http_username: oidc
+      #
+      # `catshop-tfstate`, and not `catshop-vps`. The same GitHub mints both;
+      # the `aud` claim is the only thing that tells them apart, and it is the
+      # whole authorisation boundary. A token for the state backend cannot be
+      # replayed at the signer for an SSH certificate, and the reverse.
+
+      # Empty on a push or a pull request, where `auto` is right. Set only when
+      # you start the run yourself and want to say which.
+      mode: ${{ inputs.mode || 'auto' }}
+      reset: ${{ inputs.reset || false }}
+
+  config:
+    name: "section · config"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }   # the committed-state check reads real history
+      - uses: kse-ci-cd-basics-course/catshop-grader/lab-04@v1
+        with:
+          section: config
+          path: lab-04

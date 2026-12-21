@@ -1,0 +1,19 @@
+# Provisioned, not clicked. A datasource configured by hand in the UI lives in
+# Grafana's own database and is gone the moment you `docker compose down -v` —
+# which is the same argument lab 4 made about Terraform, applied to a dashboard
+# tool.
+#
+# VictoriaMetrics answers Prometheus' query API, so Grafana talks to it as a
+# Prometheus datasource and does not need to know the difference.
+apiVersion: 1
+
+datasources:
+  - name: course-platform
+    type: prometheus
+    access: proxy
+    url: http://platform:8428
+    isDefault: true
+    jsonData:
+      # Must match the scrape interval, or Grafana's $__rate_interval picks a
+      # window shorter than one scrape and every rate() returns nothing.
+      timeInterval: 5s

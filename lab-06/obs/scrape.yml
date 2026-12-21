@@ -1,0 +1,34 @@
+# What your laptop platform scrapes.
+#
+# Default: a copy of your own application running on this machine. Start it
+# however you like — `docker compose up` from your lab 5 stack, or just
+# `python app.py` — and this reaches it through the host.
+#
+# host.docker.internal is how a container reaches the machine it is running on.
+# On Linux it needs the extra_hosts line that compose.yaml does not set, so if
+# you are on Linux, use your host's IP or add:
+#     extra_hosts: ["host.docker.internal:host-gateway"]
+global:
+  scrape_interval: 5s
+  scrape_timeout: 3s
+
+scrape_configs:
+  - job_name: my-app
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+        labels:
+          env: local
+
+  # ── pointing it at the course server instead ──────────────────────────────
+  #
+  # Tempting, and it will be REFUSED — by the rule section 2 made you write.
+  # Your nginx serves /metrics to the scraper and not to anything arriving
+  # through Caddy, and this would arrive through Caddy. A 403 here is your
+  # proof that the rule works, which is worth doing once.
+  #
+  # - job_name: my-course-stack
+  #   scheme: https
+  #   static_configs:
+  #     - targets: ["grizik.tech"]
+  #       labels: {env: integration}
+  #   metrics_path: /<your-login>/integration/metrics/0

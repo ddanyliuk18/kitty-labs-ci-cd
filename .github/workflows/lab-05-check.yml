@@ -1,0 +1,59 @@
+# Lab 5 — the checks. NOT your pipeline.
+#
+# `lab-05.yml` is the file you write: it builds, resolves a digest, and deploys
+# two environments. This file reads the result. It is named differently on
+# purpose, so your pipeline and your mark are two runs you can look at
+# separately — and so a red check here never means your deployment failed.
+#
+# Nothing here deploys, applies, or holds a certificate. The two sections that
+# look outward need no credential at all: your stack is published through
+# Caddy, so this workflow is simply a visitor.
+name: lab 5 · checks
+
+on:
+  push:
+    branches: [main]
+    paths: ["lab-05/**", ".github/workflows/lab-05*.yml"]
+  pull_request:
+    paths: ["lab-05/**", ".github/workflows/lab-05*.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # The environments section asks GitHub about your environments, the rule on
+  # prod, and the deployments that were recorded. Read-only.
+  deployments: read
+
+jobs:
+  files:
+    name: "section · files"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }   # the committed-state check reads real history
+      - uses: kse-ci-cd-basics-course/catshop-grader/lab-05@v1
+        with:
+          section: files
+          path: lab-05
+
+  environments:
+    name: "section · environments"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: kse-ci-cd-basics-course/catshop-grader/lab-05@v1
+        with:
+          section: environments
+
+  live:
+    name: "section · live"
+    runs-on: ubuntu-24.04
+    # A pull request has deployed nothing, so there is nothing new to visit —
+    # and the two environments that ARE live belong to whatever main deployed
+    # last, which this branch did not change. Run it on main and by hand.
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: kse-ci-cd-basics-course/catshop-grader/lab-05@v1
+        with:
+          section: live
