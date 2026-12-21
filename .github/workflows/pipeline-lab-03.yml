@@ -1,0 +1,107 @@
+# Lab 3 · the caller. It holds no steps of testing or building: it says what to run,
+# in which order, and reads the answers back.
+#
+#   build     _build-and-test.yml with Python 3.12: the unit suite, then the image
+#             (pushed to GHCR on push and manual runs, never on a pull request)
+#   compat    _build-and-test.yml again with Python 3.13: the unit suite only
+#   qa        _qa.yml, handed the digest that `build` produced
+#   promote   reachable only through a green qa: writes published.txt
+name: pipeline-lab-03
+
+on:
+  push:
+    branches: [lab-03]
+    paths:
+      - "lab-03/**"
+      - ".github/workflows/pipeline-lab-03.yml"
+      - ".github/workflows/_build-and-test.yml"
+      - ".github/workflows/_qa.yml"
+      - ".github/actions/**"
+      # the pipeline's own write-ups and outputs must not build a new image
+      - "!lab-03/published.txt"
+      - "!lab-03/*.md"
+      - "!lab-03/qa/*.md"
+  pull_request:
+    branches: [main]
+    paths:
+      - "lab-03/**"
+      - ".github/workflows/pipeline-lab-03.yml"
+      - ".github/workflows/_build-and-test.yml"
+      - ".github/workflows/_qa.yml"
+      - ".github/actions/**"
+  workflow_dispatch:
+    inputs:
+      break_qa:
+        description: "Experiment: tell the QA suite the partner is up in every row (the no-partner row must fail)"
+        type: boolean
+        default: false
+
+# Every scope a job does not ask for is none. Jobs ask for more below.
+permissions:
+  contents: read
+
+# One run at a time per workflow and ref. A pull-request run publishes nothing, so a
+# newer commit may cancel it. A run that pushes and promotes is never cancelled
+# halfway: a newer run waits for it instead.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    uses: ./.github/workflows/_build-and-test.yml
+    with:
+      python_version: "3.12"
+      build_image: true
+      push: ${{ github.event_name != 'pull_request' }}
+      image: ghcr.io/${{ github.repository_owner }}/catshop-lab03
+    permissions:
+      contents: read
+      packages: write
+
+  compat:
+    uses: ./.github/workflows/_build-and-test.yml
+    with:
+      python_version: "3.13"
+    # A ceiling, not a grant. A called workflow may only narrow what the caller allows,
+    # and GitHub refuses a nested job that asks for more ("The nested job ... is
+    # requesting ..., but is only allowed ..."). The called file's image job asks for
+    # packages: write. Whether a job skipped by build_image: false is exempt was not
+    # tested here, so the ceiling matches it. The test job itself runs with
+    # contents: read, the called file's own default.
+    permissions:
+      contents: read
+      packages: write
+
+  qa:
+    needs: build
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/_qa.yml
+    with:
+      image: ${{ needs.build.outputs.ref }}
+      assume_partner: ${{ inputs.break_qa == true }}
+    permissions:
+      contents: read
+      packages: read
+
+  promote:
+    needs: [build, compat, qa]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: The digest QA passed is the one that ships
+        env:
+          REF: ${{ needs.build.outputs.ref }}
+        run: |
+          case "$REF" in
+            ghcr.io/*@sha256:*) ;;
+            *) echo "::error::not a digest reference: '$REF'"; exit 1 ;;
+          esac
+          printf '%s\n' "$REF" > published.txt
+          echo "published.txt: $(cat published.txt)"
+          echo "Promoted after QA: \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-txt
+          path: published.txt
+          if-no-files-found: error

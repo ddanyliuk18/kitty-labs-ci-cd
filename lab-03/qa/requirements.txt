@@ -1,0 +1,3 @@
+# What the QA suite itself needs: it only speaks HTTP to a running stack.
+pytest==8.3.4
+requests==2.32.3
