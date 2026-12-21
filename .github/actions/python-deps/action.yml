@@ -1,0 +1,40 @@
+# A composite action: STEPS, not jobs. It runs inside the job that calls it, on that
+# job's runner, in its workspace, after its earlier steps. That is the thing a reusable
+# workflow cannot do: a reusable workflow is always jobs of its own, on fresh runners,
+# so it could never install Python next to a QA stack that a previous step started.
+#
+# Two jobs use it: the unit suite in _build-and-test.yml and the QA suite in _qa.yml.
+name: python-deps
+description: Set up one Python version and install one requirements file into it.
+
+inputs:
+  python-version:
+    description: The interpreter, e.g. "3.12".
+    required: true
+  requirements:
+    description: The requirements file to install, relative to the repository root.
+    required: true
+
+outputs:
+  python-version:
+    description: The exact interpreter that was installed, e.g. 3.12.8.
+    value: ${{ steps.python.outputs.python-version }}
+
+runs:
+  using: composite
+  steps:
+    - id: python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    # Not quiet on purpose: "Using cached" against "Downloading" in this log is how
+    # the pip cache is seen working, or not.
+    - name: pip install -r ${{ inputs.requirements }}
+      shell: bash
+      # the caller's `defaults.run` does not reach inside a composite action, so the
+      # path is resolved from the repository root explicitly
+      working-directory: ${{ github.workspace }}
+      env:
+        REQUIREMENTS: ${{ inputs.requirements }}
+      run: python -m pip install --disable-pip-version-check -r "$REQUIREMENTS"

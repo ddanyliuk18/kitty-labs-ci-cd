@@ -1,0 +1,144 @@
+# The one definition of "test it, then build it". Nothing else in the repository runs
+# the unit suite or builds the image; callers say WHAT to test and build, with inputs,
+# and read the result back through outputs.
+#
+#   test   the unit suite, on the Python the caller asks for
+#   image  builds the image once, and pushes it only if the caller says so
+name: _build-and-test
+
+on:
+  workflow_call:
+    inputs:
+      python_version:
+        description: Interpreter for the unit suite, e.g. "3.12".
+        type: string
+        required: true
+      build_image:
+        description: Build the image after the suite passes. false = the suite only.
+        type: boolean
+        default: false
+      push:
+        description: Push the image to GHCR. The caller sets it false on pull requests.
+        type: boolean
+        default: false
+      image:
+        description: Repository to push to, without a tag, e.g. ghcr.io/owner/catshop-lab03.
+        type: string
+        default: ""
+      cache_namespace:
+        description: Prefix of every cache key and scope. Bump it to get a cold run without deleting anything.
+        type: string
+        default: lab03-v1
+    outputs:
+      digest:
+        description: sha256 digest of the pushed image. Empty when nothing was pushed.
+        value: ${{ jobs.image.outputs.digest }}
+      ref:
+        description: The image by digest, image@sha256:... This is what QA pulls.
+        value: ${{ jobs.image.outputs.image_ref }}
+      tag:
+        description: The unique tag the image was also pushed under.
+        value: ${{ jobs.image.outputs.tag }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: lab-03
+
+jobs:
+  test:
+    name: test (py${{ inputs.python_version }})
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The dependency cache: the wheels pip downloaded, not an installed environment.
+      #   key           exact: same namespace, same OS, same requirements files
+      #   restore-keys  the prefix: when a requirements file changes, the newest entry
+      #                 under the prefix is restored, and pip downloads only what changed
+      - name: Cache pip downloads
+        id: pip-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ inputs.cache_namespace }}-pip-${{ runner.os }}-${{ hashFiles('lab-03/requirements.txt', 'lab-03/requirements-dev.txt') }}
+          restore-keys: |
+            ${{ inputs.cache_namespace }}-pip-${{ runner.os }}-
+
+      - name: Python and the suite's dependencies
+        uses: ./.github/actions/python-deps
+        with:
+          python-version: ${{ inputs.python_version }}
+          requirements: lab-03/requirements-dev.txt
+
+      - name: Run the unit suite
+        run: |
+          echo "pip cache exact hit: ${{ steps.pip-cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_STEP_SUMMARY"
+          python -m pytest -q --durations=5
+
+  image:
+    needs: test
+    if: inputs.build_image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write     # the only job in this pipeline that writes to GHCR
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      ref: ${{ inputs.image }}@${{ steps.build.outputs.digest }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # One build, one tag: the commit plus the run and its attempt, so a re-run never
+      # overwrites the tag of the image QA already tested. `latest` is never pushed.
+      - name: Pick a tag that names one build
+        id: tag
+        run: echo "tag=sha-${GITHUB_SHA::12}-r${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      # The layer cache belongs to buildkit, so buildx is a prerequisite, not a nicety.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - if: inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The layer cache: type=gha keeps every layer of every stage (mode=max) in the
+      # repository's Actions cache, under a scope of its own so it never collides with
+      # another build. Without mode=max only the final stage would be kept, and the
+      # builder stage's pip install would run on every build.
+      - name: Build, and push if asked
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: lab-03
+          push: ${{ inputs.push }}
+          tags: ${{ inputs.image }}:${{ steps.tag.outputs.tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          # One manifest, so the digest QA pulls is the digest of the image itself.
+          provenance: false
+          cache-from: type=gha,scope=${{ inputs.cache_namespace }}-image
+          cache-to: type=gha,scope=${{ inputs.cache_namespace }}-image,mode=max
+
+      - name: What was built
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          echo "tag:    $TAG"
+          echo "digest: $DIGEST"
+          echo "ref:    $IMAGE@$DIGEST"
+          {
+            echo "| | |"
+            echo "|---|---|"
+            echo "| tag | \`$TAG\` |"
+            echo "| ref | \`$IMAGE@$DIGEST\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

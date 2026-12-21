@@ -1,0 +1,6 @@
+# Allow-list: the image needs two files, so everything else stays out of the build
+# context — .env, .venv, tests, data, the partner stubs, CACHE.md, published.txt.
+# A new file is excluded until someone decides it belongs in the image.
+*
+!app.py
+!requirements.txt
