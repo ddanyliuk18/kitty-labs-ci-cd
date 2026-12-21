@@ -1,0 +1,247 @@
+# Lab 4 bonus experiments, run by hand against my own space and my own state.
+#
+# The given lab-04.yml deploys and is graded. This file does the things that
+# workflow does not: stop a copy behind Terraform's back, raise count to three
+# and back, read which keys the state holds, and destroy and rebuild. It gets
+# the same two credentials the same way, from the course's own composite actions:
+#
+#   catshop-cert   OIDC token, aud=catshop-vps      -> one-hour SSH certificate,
+#                                                      DOCKER_HOST, TF_VAR_*
+#   catshop-state  OIDC token, aud=catshop-tfstate  -> TF_HTTP_PASSWORD
+#
+# Nothing is stored: no key, no token, no secret in the repository's settings.
+#
+# There is ONE space and ONE state per student. Every experiment here ends with
+# the stack back at web_count=2 and a plan that reports no changes, so whatever
+# lab-04.yml last deployed is what is left standing.
+name: lab 4 experiments
+
+on:
+  # A push of this file only registers the workflow, so it can be dispatched
+  # from a branch. That job touches no server.
+  push:
+    branches: [lab-04]
+    paths: [".github/workflows/lab-04-experiments.yml"]
+  workflow_dispatch:
+    inputs:
+      experiment:
+        description: "drift · three (count 2->3->2) · state-keys · destroy-and-restore"
+        type: choice
+        options: [drift, three, state-keys, destroy-and-restore]
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  registered:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Registered. Actions -> lab 4 experiments -> Run workflow, branch lab-04." >> "$GITHUB_STEP_SUMMARY"
+
+  experiment:
+    if: github.event_name == 'workflow_dispatch'
+    name: "experiment · ${{ inputs.experiment }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write          # both tokens are minted in this job
+    defaults:
+      run:
+        working-directory: lab-04/terraform
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      # Each docker API call is a fresh ssh login on the course server. Four at
+      # a time, as the course's own deploy uses, keeps under the process cap.
+      TF_CLI_ARGS_plan: "-parallelism=4"
+      TF_CLI_ARGS_apply: "-parallelism=4"
+      TF_CLI_ARGS_destroy: "-parallelism=4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.9.8"   # the course's pin
+          terraform_wrapper: false     # keeps plan's real exit code
+
+      - id: cert
+        name: prove who this run is, and get a one-hour certificate
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
+        with:
+          signer: https://grizik.tech
+
+      - id: state
+        name: mint the state credential and check the address
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-04
+          audience: catshop-tfstate
+          username: oidc
+
+      - name: terraform init (partial backend configuration)
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+          LOCK: ${{ steps.state.outputs.lock_address }}
+        run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=$ADDR" \
+            -backend-config="lock_address=$LOCK" \
+            -backend-config="unlock_address=$LOCK"
+
+      # Every experiment starts from a deployed, converged stack. Anything else
+      # and the results would mean something different.
+      - name: the stack is deployed and converged
+        if: inputs.experiment != 'destroy-and-restore'
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode >/tmp/pre.plan 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" != 0 ]; then
+            tail -20 /tmp/pre.plan
+            echo "::error::plan exit $rc before the experiment. Deploy first (Actions -> lab 4 -> Run workflow on lab-04), then re-run."
+            exit 1
+          fi
+          echo "plan exit 0: state and space agree"
+
+      # ── drift ────────────────────────────────────────────────────────────
+      - name: "drift: stop one copy behind Terraform's back, plan, repair"
+        if: inputs.experiment == 'drift'
+        run: |
+          set -euo pipefail
+          url=$(terraform output -raw url)
+          victim=$(terraform output -json backends | jq -r '.[0]')
+          hit() { curl -sS -m 5 -H 'Connection: close' "$@"; }
+
+          echo "## before: 8 x GET /whoami"
+          for _ in $(seq 8); do hit "$url/whoami"; done | sort | uniq -c
+
+          echo "## docker stop $victim   (Terraform is not told)"
+          docker stop "$victim" >/dev/null
+          docker ps -a --format '{{.Names}}\t{{.Status}}' | sort
+
+          echo "## 20 x GET /health with one copy stopped: code, seconds"
+          for _ in $(seq 20); do
+            curl -s -o /dev/null -m 5 -H 'Connection: close' -w '%{http_code} %{time_total}\n' "$url/health" || echo "000 timeout"
+          done | tee /tmp/health.txt
+          echo "200s: $(grep -c '^200 ' /tmp/health.txt || true) of 20"
+          echo "## 8 x GET /whoami with one copy stopped"
+          for _ in $(seq 8); do hit "$url/whoami"; done | sort | uniq -c
+
+          echo "## terraform plan -detailed-exitcode"
+          set +e
+          terraform plan -no-color -detailed-exitcode -out=tfplan
+          rc=$?
+          set -e
+          echo "plan exit code: $rc"
+          # Addresses and actions only. The JSON plan carries every attribute in
+          # it, the database password included, so it is never printed whole.
+          echo "## resources the plan would touch"
+          terraform show -json tfplan | jq -c '[.resource_changes[]
+            | select(.change.actions != ["no-op"] and .change.actions != ["read"])
+            | {address, actions: .change.actions}]'
+          [ "$rc" = 2 ] || { echo "::error::plan did not notice the stopped copy (exit $rc)"; exit 1; }
+
+          echo "## terraform apply tfplan"
+          terraform apply -no-color tfplan
+          sleep 6   # one resolver period (valid=5s), so the proxy sees the copy again
+          echo "## after: 12 x GET /whoami"
+          for _ in $(seq 12); do hit "$url/whoami"; done | sort | uniq -c
+          set +e
+          terraform plan -no-color -detailed-exitcode >/dev/null
+          echo "plan after repair, exit code: $?"
+
+      # ── three ────────────────────────────────────────────────────────────
+      - name: "three: count 2 -> 3, then back to 2"
+        if: inputs.experiment == 'three'
+        run: |
+          set -euo pipefail
+          url=$(terraform output -raw url)
+          proxy=$(docker ps --format '{{.Names}}\t{{.Ports}}' | awk -F'\t' '$2 ~ /->/ {print $1; exit}')
+          upstream() { docker exec "$1" sed -n '/^upstream/,/^}/p' /etc/nginx/conf.d/default.conf; }
+          whoami() { for _ in $(seq "$1"); do curl -sS -m 5 -H 'Connection: close' "$url/whoami"; done | sort | uniq -c; }
+          # Every 0.2 s while an apply runs: what a visitor sees when the proxy
+          # is replaced.
+          watch_start() { ( while :; do curl -s -o /dev/null -m 2 -w '%{http_code}\n' "$url/health" || echo 000; sleep 0.2; done ) > "$1" 2>/dev/null & echo $! > /tmp/watch.pid; }
+          watch_stop() { kill "$(cat /tmp/watch.pid)"; sleep 1; echo "visitor during apply: $(sort "$1" | uniq -c | tr '\n' ' ')"; }
+          # Run terraform to a log, fail the step if it fails, then show the
+          # lines that matter. (A pipe into grep would hide the exit code.)
+          tfl() { pat="$1"; shift; terraform "$@" > /tmp/tf.log 2>&1 || { cat /tmp/tf.log; exit 1; }; grep -E "$pat" /tmp/tf.log || true; }
+
+          echo "## the proxy holds, at web_count=2"
+          upstream "$proxy"
+          echo "## plan at web_count=3"
+          tfl '^  #|^Plan:|forces replacement' plan -no-color -var web_count=3 -out=tfplan
+          watch_start /tmp/up.txt
+          tfl 'Creating|Destroying|complete|^Apply|^upstream_block|server ' apply -no-color tfplan
+          watch_stop /tmp/up.txt
+          proxy=$(docker ps --format '{{.Names}}\t{{.Ports}}' | awk -F'\t' '$2 ~ /->/ {print $1; exit}')
+          echo "## the proxy holds, at web_count=3"
+          upstream "$proxy"
+          sleep 3
+          echo "## 15 x GET /whoami"
+          whoami 15
+
+          echo "## and back: plan at web_count=2"
+          tfl '^  #|^Plan:' plan -no-color -out=tfplan
+          watch_start /tmp/down.txt
+          tfl 'Creating|Destroying|complete|^Apply' apply -no-color tfplan
+          watch_stop /tmp/down.txt
+          proxy=$(docker ps --format '{{.Names}}\t{{.Ports}}' | awk -F'\t' '$2 ~ /->/ {print $1; exit}')
+          upstream "$proxy"
+          sleep 3
+          echo "## 10 x GET /whoami"
+          whoami 10
+          set +e
+          terraform plan -no-color -detailed-exitcode >/dev/null
+          echo "plan at web_count=2, exit code: $?"
+
+      # ── the state is a secret ────────────────────────────────────────────
+      # `state pull` writes the whole state to stdout. It goes straight into jq
+      # and never into a file, a log line or an artifact. Only key names and
+      # counts come out.
+      - name: "state-keys: which attributes the state holds (names only)"
+        if: inputs.experiment == 'state-keys'
+        run: |
+          set -euo pipefail
+          echo "## every attribute key in the state"
+          terraform state pull | jq -c '[.resources[].instances[].attributes | keys] | flatten | unique'
+          echo "## the keys Terraform itself flags as sensitive, per resource (paths, no values)"
+          terraform state pull | jq -r '.resources[] | "\(.type).\(.name): \([.instances[].sensitive_attributes[]? | map((.value // .) | tostring) | join(".")] | unique | join(", "))"'
+          echo "## the generated password: length, and how many strings in the state contain it"
+          terraform state pull | jq '(.resources[] | select(.type == "random_password") | .instances[0].attributes.result) as $pw
+            | {length: ($pw | length), strings_containing_it: ([.. | strings | select(contains($pw))] | length)}'
+
+      # ── destroy, and build it again ──────────────────────────────────────
+      - name: "destroy-and-restore: destroy, count what is left, apply again"
+        if: inputs.experiment == 'destroy-and-restore'
+        run: |
+          set -euo pipefail
+          space() {
+            echo "containers: $(docker ps -aq | wc -l)  $(docker ps -a --format '{{.Names}}' | sort | tr '\n' ' ')"
+            echo "networks:   $(docker network ls --format '{{.Name}}' | grep -cvxE 'bridge|host|none')  $(docker network ls --format '{{.Name}}' | grep -vxE 'bridge|host|none' | tr '\n' ' ')"
+            echo "volumes:    $(docker volume ls -q | wc -l)  $(docker volume ls -q | tr '\n' ' ')"
+          }
+          echo "## my space before"
+          space
+          echo "## terraform destroy"
+          terraform destroy -no-color -auto-approve
+          echo "## my space after destroy"
+          space
+          echo "## and back: terraform apply"
+          terraform apply -no-color -auto-approve > /tmp/tf.log 2>&1 || { cat /tmp/tf.log; exit 1; }
+          grep -E 'Creat|complete|^Apply|^url' /tmp/tf.log || true
+          url=$(terraform output -raw url)
+          for _ in $(seq 30); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$url/health")" = 200 ] && break
+            sleep 2
+          done
+          echo "/health: $(curl -sS -m 5 "$url/health")"
+          for _ in $(seq 10); do curl -sS -m 5 -H 'Connection: close' "$url/whoami"; done | sort | uniq -c
+          set +e
+          terraform plan -no-color -detailed-exitcode >/dev/null
+          echo "plan after restore, exit code: $?"
