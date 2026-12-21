@@ -1,0 +1,13 @@
+.venv/
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.pyc
+.pytest_cache/
+
+data/
+.git/
+# The Lab 1 bonus application has its own image and build context.
+own-app/

@@ -1,0 +1,23 @@
+# Secrets never enter the build context.
+.env
+.env.*
+!.env.example
+
+# VCS, IDE and local build output: large, and none of it belongs in an image.
+.git/
+.idea/
+.vs/
+.vscode/
+build/
+build-*/
+cmake-build-*/
+out/
+*.log
+data/
+
+# Not inputs to the image: docs, compose, experiments, the smoke test.
+*.md
+compose.yaml
+experiments/
+scripts/
+**/__pycache__/

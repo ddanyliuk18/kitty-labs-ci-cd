@@ -1,0 +1,7 @@
+# The repository root ignores .env already; repeated here so this folder is safe on its own.
+.env
+build/
+build-*/
+cmake-build-*/
+data/
+__pycache__/

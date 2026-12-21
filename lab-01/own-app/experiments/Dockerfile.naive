@@ -1,0 +1,11 @@
+# Experiment only (section 1 "before"): source copied BEFORE the packages are installed,
+# so any edit to any file re-runs apt-get and the whole build. Build from own-app/:
+#   docker build -f experiments/Dockerfile.naive -t studyroom:naive .
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+WORKDIR /src
+COPY . .
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y g++ cmake make pkg-config libboost-dev libopus-dev libpq-dev
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_CLIENT=OFF && cmake --build build --target server -j"$(nproc)"
+ENV DATA_DIR=/data DEFAULT_TRACKS_DIR=/src/tracks
+EXPOSE 8080/tcp 25045/tcp 25046/udp
+CMD ["/src/build/server/server"]

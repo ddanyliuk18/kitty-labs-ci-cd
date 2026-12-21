@@ -1,0 +1,18 @@
+# Experiment only (section 1 "after", section 2 "before"): the cache-friendly order, but
+# one stage, so the compiler, CMake and Boost headers ship, and the process runs as root.
+#   docker build -f experiments/Dockerfile.single-stage -t studyroom:single .
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+RUN apt-get -o Acquire::Retries=5 update \
+ && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+      g++ cmake make pkg-config libboost-dev libopus-dev libpq-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY CMakeLists.txt boost_throw_exception_compat.cpp ./
+COPY shared/ shared/
+COPY server/ server/
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_CLIENT=OFF \
+ && cmake --build build --target server -j"$(nproc)"
+COPY tracks/ /app/tracks/
+ENV DATA_DIR=/data DEFAULT_TRACKS_DIR=/app/tracks
+EXPOSE 8080/tcp 25045/tcp 25046/udp
+CMD ["/src/build/server/server"]
