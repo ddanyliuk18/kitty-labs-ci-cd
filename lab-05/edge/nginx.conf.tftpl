@@ -1,0 +1,59 @@
+# The edge's configuration, rendered by templatefile() in main.tf from a loop
+# over var.envs: a third environment is one entry in one variable.
+#
+# Caddy strips /<login>/ before this file sees anything, so here the paths are
+# /integration/... and /prod/... .
+
+# Docker's embedded DNS. An upstream written literally in proxy_pass is
+# resolved once, at start-up, and nginx refuses to start if it does not
+# resolve; this door starts before either environment exists. A variable in
+# proxy_pass defers the lookup to the request, through this resolver.
+resolver 127.0.0.11 valid=5s ipv6=off;
+
+# One id per request, end to end: kept if the caller sent one, made here if
+# not, and handed back in the response.
+map $http_x_request_id $catshop_request_id {
+    ""      $request_id;
+    default $http_x_request_id;
+}
+
+server {
+    listen 80;
+    server_name _;
+    default_type text/plain;
+
+    # Caddy's health_uri. Answered here and only here, so the door is "up"
+    # for Caddy even when no environment is applied yet. A 404 on this path
+    # makes Caddy answer 503 for every path under the prefix.
+    location = /health {
+        access_log off;
+        return 200 "edge ok\n";
+    }
+
+%{ for env in envs ~}
+    location /${env}/ {
+        set $upstream_${env} ${env}-proxy;
+        # proxy_pass with a variable ignores the trailing-slash form that
+        # would strip /${env}/, silently. This rewrite is what strips it:
+        # /${env}/health reaches the app as /health. Query strings survive.
+        rewrite ^/${env}/(.*)$ /$1 break;
+        proxy_pass http://$upstream_${env}:${proxy_port};
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Request-ID $catshop_request_id;
+        add_header X-Request-ID $catshop_request_id always;
+
+        proxy_connect_timeout 2s;
+        proxy_read_timeout    15s;
+    }
+
+%{ endfor ~}
+    # Everything else is not an environment. A 404, never a 200: a catch-all
+    # that answers 200 is how a broken route looks healthy.
+    location / {
+        return 404 "catshop: no environment at this path\n";
+    }
+}
