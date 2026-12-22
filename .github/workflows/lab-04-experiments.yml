@@ -82,7 +82,8 @@ jobs:
           audience: catshop-tfstate
           username: oidc
 
-      - name: terraform init (partial backend configuration)
+      - id: init
+        name: terraform init (partial backend configuration)
         env:
           ADDR: ${{ steps.state.outputs.address }}
           LOCK: ${{ steps.state.outputs.lock_address }}
@@ -94,7 +95,8 @@ jobs:
 
       # Every experiment starts from a deployed, converged stack. Anything else
       # and the results would mean something different.
-      - name: the stack is deployed and converged
+      - id: pre
+        name: the stack is deployed and converged
         if: inputs.experiment != 'destroy-and-restore'
         run: |
           set +e
@@ -160,6 +162,8 @@ jobs:
         if: inputs.experiment == 'three'
         run: |
           set -euo pipefail
+          # If this step dies half-way, the visitor loop must not outlive it.
+          trap 'kill "$(cat /tmp/watch.pid 2>/dev/null)" 2>/dev/null || true' EXIT
           url=$(terraform output -raw url)
           proxy=$(docker ps --format '{{.Names}}\t{{.Ports}}' | awk -F'\t' '$2 ~ /->/ {print $1; exit}')
           upstream() { docker exec "$1" sed -n '/^upstream/,/^}/p' /etc/nginx/conf.d/default.conf; }
@@ -228,6 +232,16 @@ jobs:
           }
           echo "## my space before"
           space
+          # Destroy only touches what this state holds. Still, stop here if the
+          # space holds anything this lab did not declare (lab 5, lab 6, or
+          # anything else): this experiment is about lab 4 and nothing more.
+          foreign=$( { docker ps -a --format '{{.Names}}' | grep -vxE 'catshop-(db|proxy|web-[0-9]+)';
+                       docker network ls --format '{{.Name}}' | grep -vxE 'bridge|host|none|catshop-net';
+                       docker volume ls -q | grep -vx 'catshop-db-data'; } || true)
+          if [ -n "$foreign" ]; then
+            echo "::error::the space holds something lab 4 did not declare; not destroying: $foreign"
+            exit 1
+          fi
           echo "## terraform destroy"
           terraform destroy -no-color -auto-approve
           echo "## my space after destroy"
@@ -245,3 +259,28 @@ jobs:
           set +e
           terraform plan -no-color -detailed-exitcode >/dev/null
           echo "plan after restore, exit code: $?"
+
+      # ── whatever happened above, put back what the files declare ─────────
+      # Runs even when an experiment step failed half-way: a copy left stopped,
+      # count left at 3, a stack left destroyed. It is skipped only when the
+      # stack was not deployed and converged to begin with, because then there
+      # is nothing to put back and an apply here would be a deploy nobody asked
+      # for.
+      - id: restore
+        name: restore the declared stack (web_count=2)
+        if: always() && steps.init.outcome == 'success' && (steps.pre.outcome == 'success' || inputs.experiment == 'destroy-and-restore')
+        run: |
+          set +e
+          terraform apply -no-color -auto-approve -lock-timeout=120s > /tmp/restore.log 2>&1
+          rc=$?
+          grep -E '^Apply complete|Creating|Modifying|Destroying' /tmp/restore.log
+          [ "$rc" = 0 ] || { cat /tmp/restore.log; exit 1; }
+
+      - name: the final plan reports no changes
+        if: always() && steps.restore.outcome != 'skipped' && steps.init.outcome == 'success'
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -lock-timeout=120s > /tmp/final.plan 2>&1
+          rc=$?
+          echo "final plan exit code: $rc"
+          [ "$rc" = 0 ] || { grep -E '^  #|^Plan:|Error' /tmp/final.plan; exit 1; }
