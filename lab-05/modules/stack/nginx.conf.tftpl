@@ -1,0 +1,54 @@
+# This environment's proxy, rendered by templatefile() in main.tf.
+#
+# It sees requests the edge has already stripped of /<env>/, so here the
+# paths are the app's own: /health, /ready, /whoami ...
+#
+# The server lines come from the same number the app copies are created with
+# (replicas = count), so raising replicas adds a line without anybody editing
+# this file. Lab 6 adds one /metrics/<n> route per copy from the same loop.
+
+# Docker's DNS. app-<n> is re-resolved every 2 s, so a copy replaced on a new
+# address (every deploy, see create_before_destroy) is found again quickly.
+resolver 127.0.0.11 valid=2s ipv6=off;
+
+# max_fails=0: never mark a copy "down". Measured in the local rehearsal: a
+# new copy holds its alias from the moment its container starts, a few seconds
+# before python listens. With max_fails=1 those refusals disabled the NEW
+# copies for fail_timeout, Terraform then removed the OLD ones, and nginx had
+# "no live upstreams" for ~2 s (4 x 502 of 124 requests). With 0, every
+# request walks the list: a refusal costs nothing and the next copy answers.
+upstream app {
+    zone app_${env} 64k;   # shared memory: required for `resolve`
+%{ for i in range(replicas) ~}
+    server app-${i}:${app_port} resolve max_fails=0;
+%{ endfor ~}
+}
+
+server {
+    listen 80;
+    default_type text/plain;
+
+    # The container's own liveness, for docker's healthcheck only. Not the
+    # environment's /health: that one goes to the app, below.
+    location = /proxy-health {
+        access_log off;
+        return 200 "proxy ${env} ok\n";
+    }
+
+    location / {
+        proxy_pass http://app;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # A copy that is down, or an address that just went away during a
+        # deploy, is retried on the other copy inside the same request.
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+        proxy_next_upstream_tries 0;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout    10s;
+
+        add_header X-Upstream $upstream_addr always;
+    }
+}

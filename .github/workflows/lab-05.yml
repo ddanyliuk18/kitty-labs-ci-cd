@@ -1,0 +1,548 @@
+# Lab 5: two environments, one artifact.
+#
+#   build ──> resolve (ONE digest) ──> edge ──> integration ──> qa ──> [sign-off] ──> prod
+#                       └──> prod-gate (reads prod's protection rule) ──────────────────┘
+#
+# build      the only job that makes an image, once, pushed to GHCR
+# resolve    turns it into a digest; every job after it is handed that digest
+#            and nothing else. A rollback starts here: workflow_dispatch with a
+#            digest skips build, and resolve checks the digest exists
+# prod-gate  reads prod's protection rule from the API; no rule, no prod
+# edge       the front door (state lab-05-edge), applied first, no Environment
+# integration  GitHub Environment "integration", state lab-05-integration
+# qa         lab 3's _qa.yml, called with base_url = the integration URL
+# sign-off   optional third Environment that deploys nothing (bonus); runs only
+#            when the repository variable RELEASE_REVIEW_GATE is "on"
+# prod       GitHub Environment "prod" (required reviewer, main only),
+#            state lab-05-prod, never on a pull request
+#
+# A pull request builds, plans edge and integration, and applies nothing.
+# A push to main applies. Credentials: OIDC only, through the course actions.
+name: lab 5
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "lab-05/**"
+      - ".github/workflows/lab-05.yml"
+      - ".github/workflows/_qa.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "lab-05/**"
+      - ".github/workflows/lab-05.yml"
+      - ".github/workflows/_qa.yml"
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Roll back (or forward) to this EXISTING digest, sha256:<64 hex>. Builds nothing. Empty = build this commit."
+        type: string
+        default: ""
+      clear_space:
+        description: "ONCE, lab 4 -> lab 5: remove EVERY container in my space before the edge is applied (lab 4 holds the port)."
+        type: boolean
+        default: false
+      clear_space_confirm:
+        description: 'With clear_space only: type  remove-every-container-in-my-space'
+        type: string
+        default: ""
+      qa_break:
+        description: "Experiment: make the QA suite expect a digest nobody built, to prove a red QA keeps prod from starting."
+        type: boolean
+        default: false
+
+# Every job asks for what it needs and nothing else.
+permissions: {}
+
+# One deploy at a time against the one space; plans of one PR replace each
+# other. A new push waits for the running deploy instead of cancelling it
+# half-way through an apply.
+concurrency:
+  group: lab-05-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'deploy' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  # Each docker API call is a fresh ssh login on the course server; four at a
+  # time keeps under its process cap (the course's own deploy uses the same).
+  TF_CLI_ARGS_plan: "-parallelism=4 -lock-timeout=120s"
+  TF_CLI_ARGS_apply: "-parallelism=4 -lock-timeout=120s"
+
+jobs:
+  # ── the one build ────────────────────────────────────────────────────────
+  build:
+    name: build (once)
+    if: github.event_name != 'workflow_dispatch' || inputs.digest == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write       # push to ghcr.io/<owner>/catshop-lab05
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      tag: ${{ steps.name.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: name
+        name: image name (GHCR wants lower case)
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/catshop-lab05" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The tag is a label for people. Nothing after resolve ever reads it.
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: lab-05/app
+          push: true
+          provenance: false       # one manifest, so the digest is the image's own
+          tags: ${{ steps.name.outputs.image }}:${{ steps.name.outputs.tag }}
+          build-args: GIT_SHA=${{ github.sha }}
+          # links the package to this repository, so this repository's jobs can
+          # pull it with their own GITHUB_TOKEN even while it is private
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=lab-05
+          cache-to: type=gha,scope=lab-05,mode=max
+
+  # ── one digest, decided once ─────────────────────────────────────────────
+  resolve:
+    name: resolve (one digest)
+    needs: build
+    # build is skipped on a rollback, and a skipped need would skip this job too
+    if: >-
+      always() && (needs.build.result == 'success' ||
+      (needs.build.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.digest != ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      digest: ${{ steps.pin.outputs.digest }}
+      ref: ${{ steps.pin.outputs.ref }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: pin
+        env:
+          WANTED: ${{ inputs.digest }}
+          BUILT: ${{ needs.build.outputs.digest }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/catshop-lab05"
+          if [ -n "$WANTED" ]; then
+            if ! [[ "$WANTED" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::digest input '$WANTED' is not sha256:<64 hex>"; exit 1
+            fi
+            # It must be something that was built and pushed before.
+            docker buildx imagetools inspect "$image@$WANTED" >/dev/null
+            digest="$WANTED"; how="workflow_dispatch input: nothing was built"
+          else
+            digest=$(docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            if [ "$digest" != "$BUILT" ]; then
+              echo "::error::$image:$TAG resolves to $digest, but build pushed $BUILT: the tag moved"; exit 1
+            fi
+            how="built by this run, tag $TAG resolved and checked"
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=$image@$digest" >> "$GITHUB_OUTPUT"
+          echo "### One artifact: \`$image@$digest\`  ($how)" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── is prod's gate really there? ─────────────────────────────────────────
+  # The approval click is a setting on the Environment, not a line here. A job
+  # that names an Environment which does not exist makes GitHub create it with
+  # NO rule, and then prod deploys without anybody clicking. This job reads the
+  # rule before prod may start; it names no Environment itself, so it creates
+  # nothing. Read-only: on a public repository GitHub answers this endpoint to
+  # anyone with read access. If it cannot read the rule, prod does not start.
+  prod-gate:
+    name: prod gate (the protection rule exists)
+    needs: resolve
+    if: >-
+      always() && needs.resolve.result == 'success' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      deployments: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # release-review is checked only when the sign-off job will use it
+      CHECK: ${{ vars.RELEASE_REVIEW_GATE == 'on' && 'prod release-review' || 'prod' }}
+    steps:
+      - name: read the rules of ${{ vars.RELEASE_REVIEW_GATE == 'on' && 'prod and release-review' || 'prod' }}
+        run: |
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/environments"
+          get() {  # get <path> <file>: prints the HTTP status
+            curl -sS -m 20 -o "$2" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" "$api/$1" || true   # on failure -w prints 000
+          }
+          bad=0
+          for e in $CHECK; do
+            code=$(get "$e" env.json)
+            if [ "$code" = 404 ]; then
+              echo "::error::Environment '$e' does not exist. Create it with a required reviewer and deployment branches = main BEFORE a run names it (lab-05/RUNBOOK.md, section 1)"
+              bad=1; continue
+            elif [ "$code" != 200 ]; then
+              echo "::error::could not read Environment '$e' (HTTP $code); not starting prod on a rule nobody could read"
+              bad=1; continue
+            fi
+            # reviewers are found by shape, not by the rule's type string
+            reviewers=$(jq '[.protection_rules[]? | select(has("reviewers")) | .reviewers[]?] | length' env.json)
+            self=$(jq '[.protection_rules[]? | select(has("reviewers")) | .prevent_self_review == true] | any' env.json)
+            branches=$(jq -r 'if .deployment_branch_policy == null then "any"
+              elif .deployment_branch_policy.protected_branches then "protected"
+              else "custom" end' env.json)
+            if [ "$branches" = custom ]; then
+              code=$(get "$e/deployment-branch-policies?per_page=100" policies.json)
+              if [ "$code" = 200 ]; then
+                # every policy as type:name; a name is a pattern, so "main" must be literal
+                names=$(jq -r '[.branch_policies[]? | "\(.type // "branch"):\(.name)"] | join(",")' policies.json)
+                count=$(jq '.total_count // (.branch_policies | length)' policies.json)
+              else
+                names="?(HTTP $code)"; count=-1
+              fi
+              branches="custom: ${names:-none}"
+            fi
+            echo "$e: $reviewers required reviewer(s), deployment branches: $branches, prevent self-review: $self"
+            if [ "$reviewers" -lt 1 ]; then
+              echo "::error::Environment '$e' has no required reviewer: nobody would be asked before a deploy"; bad=1
+            fi
+            # Only main, and nothing else: exactly one policy, the branch named "main".
+            # "Protected branches" is refused too: it lets any protected branch deploy.
+            case "$branches" in
+              any) echo "::error::Environment '$e' accepts deployments from any branch; it must accept main only"; bad=1 ;;
+              protected) echo "::error::Environment '$e' accepts any protected branch; set Selected branches = main only"; bad=1 ;;
+              *) if [ "$count" != 1 ] || [ "$names" != "branch:main" ]; then
+                   echo "::error::Environment '$e' must allow exactly one deployment branch, main (found: ${names:-none})"; bad=1
+                 fi ;;
+            esac
+            if [ "$self" = true ]; then
+              echo "::warning::Environment '$e' prevents self-review: if you are its only reviewer you cannot approve your own run"
+            fi
+          done
+          rm -f env.json policies.json
+          if [ "$bad" = 0 ]; then
+            echo "### prod gate: $CHECK protected (a required reviewer; deployments from main only, read from the API)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$bad"
+
+  # ── the front door, first ────────────────────────────────────────────────
+  edge:
+    name: edge (front door)
+    needs: resolve
+    if: always() && needs.resolve.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write          # both course credentials are minted from OIDC
+    defaults:
+      run:
+        working-directory: lab-05/edge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: clear_space is confirmed, or not asked for
+        if: github.event_name == 'workflow_dispatch' && inputs.clear_space
+        env:
+          CONFIRM: ${{ inputs.clear_space_confirm }}
+        run: |
+          if [ "$CONFIRM" != "remove-every-container-in-my-space" ]; then
+            echo "::error::clear_space needs clear_space_confirm = remove-every-container-in-my-space. Nothing was removed."
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::clear_space runs from main only. Nothing was removed."; exit 1
+          fi
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
+        with:
+          signer: https://grizik.tech
+
+      # Lab 4's stack holds the one port. Removed once, by hand, with two inputs.
+      # Its state (lab-04) is not touched; lab 4's workflow can re-apply it.
+      - name: clear the space (lab 4 -> lab 5)
+        if: github.event_name == 'workflow_dispatch' && inputs.clear_space && inputs.clear_space_confirm == 'remove-every-container-in-my-space' && github.ref == 'refs/heads/main'
+        run: |
+          echo "## before"; docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
+          docker ps -aq | xargs -r docker rm -f
+          echo "## after";  docker ps -a --format '{{.Names}}\t{{.Status}}'
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-05-edge
+
+      - name: terraform init
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+          LOCK: ${{ steps.state.outputs.lock_address }}
+        run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=$ADDR" \
+            -backend-config="lock_address=$LOCK" \
+            -backend-config="unlock_address=$LOCK"
+
+      - name: terraform plan
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -out=tfplan
+          rc=$?
+          set -e
+          [ "$rc" = 1 ] && exit 1
+          echo "plan exit $rc (0 = nothing to change, 2 = changes)"
+
+      - name: terraform apply
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: terraform apply -no-color tfplan
+
+      - name: the door answers /health (Caddy checks it before routing anything)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          url="${TF_VAR_public_url%/}"
+          for i in $(seq 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$url/health" || true)
+            echo "try $i: $url/health -> $code"
+            [ "$code" = 200 ] && break
+            sleep 3
+          done
+          [ "$code" = 200 ]
+          for e in integration prod; do
+            echo "$url/$e/health -> $(curl -s -o /dev/null -w '%{http_code}' -m 5 "$url/$e/health" || true)  (502 = route exists, environment not applied yet)"
+          done
+
+  # ── integration ──────────────────────────────────────────────────────────
+  integration:
+    name: integration
+    needs: [resolve, edge]
+    if: always() && needs.resolve.result == 'success' && needs.edge.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: integration
+      url: ${{ steps.answer.outputs.url }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: read           # the engine pulls the image with this job's token
+    defaults:
+      run:
+        working-directory: lab-05/envs/integration
+    outputs:
+      url: ${{ steps.answer.outputs.url }}
+      fingerprint: ${{ steps.plan.outputs.fingerprint }}
+    env:
+      ENV_NAME: integration
+      EXPECT_DIGEST: ${{ needs.resolve.outputs.digest }}
+      # The ONLY image input: name@sha256:..., from resolve. No tag, no build.
+      TF_VAR_image: ${{ needs.resolve.outputs.ref }}
+      TF_VAR_cat_greeting: ${{ vars.CAT_GREETING }}
+    steps: &deploy
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      # Says whether each value is there, never what it is.
+      - name: this Environment holds DB_PASSWORD, APP_SECRET and CAT_GREETING
+        env:
+          HAS_DB_PASSWORD: ${{ secrets.DB_PASSWORD != '' }}
+          HAS_APP_SECRET: ${{ secrets.APP_SECRET != '' }}
+          HAS_CAT_GREETING: ${{ vars.CAT_GREETING != '' }}
+        run: |
+          echo "environment $ENV_NAME: DB_PASSWORD=$HAS_DB_PASSWORD APP_SECRET=$HAS_APP_SECRET CAT_GREETING=$HAS_CAT_GREETING"
+          echo "CAT_GREETING (a variable, so it may be printed): $TF_VAR_cat_greeting"
+          [ "$HAS_DB_PASSWORD" = true ] && [ "$HAS_APP_SECRET" = true ] && [ "$HAS_CAT_GREETING" = true ] || {
+            echo "::error::Settings -> Environments -> $ENV_NAME is missing a secret or the variable (see lab-05/RUNBOOK.md, section 1)"; exit 1; }
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
+        with:
+          signer: https://grizik.tech
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-05-${{ env.ENV_NAME }}
+
+      - name: terraform init
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+          LOCK: ${{ steps.state.outputs.lock_address }}
+        run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=$ADDR" \
+            -backend-config="lock_address=$LOCK" \
+            -backend-config="unlock_address=$LOCK"
+
+      # The plan prints `fingerprint`: the hash /ready will report, before
+      # anything is deployed (bonus). The secrets reach terraform here and
+      # in apply only, never another step.
+      - id: plan
+        name: terraform plan
+        env:
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_app_secret: ${{ secrets.APP_SECRET }}
+          TF_VAR_registry_username: ${{ github.actor }}
+          TF_VAR_registry_password: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -out=tfplan
+          rc=$?
+          set -e
+          [ "$rc" = 1 ] && exit 1
+          fp=$(terraform show -json tfplan | jq -r '.planned_values.outputs.fingerprint.value')
+          echo "fingerprint=$fp" >> "$GITHUB_OUTPUT"
+          echo "plan exit $rc; $ENV_NAME will report config=$fp" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: terraform apply
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_app_secret: ${{ secrets.APP_SECRET }}
+          TF_VAR_registry_username: ${{ github.actor }}
+          TF_VAR_registry_password: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          terraform apply -no-color tfplan
+          rm -f tfplan
+
+      # "Deployed" is not "answered". Through Caddy, from outside: the digest
+      # it runs, the configuration it reports, and two different copies.
+      - id: answer
+        name: the environment answers, with this digest
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          FINGERPRINT: ${{ steps.plan.outputs.fingerprint }}
+        run: |
+          url="${TF_VAR_public_url%/}/$ENV_NAME"
+          for i in $(seq 40); do
+            got=$(curl -s -m 5 "$url/version" | jq -r '.digest // empty' 2>/dev/null || true)
+            echo "try $i: $url/version -> ${got:-no answer}"
+            [ "$got" = "$EXPECT_DIGEST" ] && break
+            sleep 3
+          done
+          [ "$got" = "$EXPECT_DIGEST" ] || { echo "::error::$url never answered with $EXPECT_DIGEST"; exit 1; }
+          ready=$(curl -s -m 5 "$url/ready")
+          echo "/ready: $ready"
+          [ "$(echo "$ready" | jq -r .ready)" = true ]
+          [ "$(echo "$ready" | jq -r .config)" = "$FINGERPRINT" ] || { echo "::error::/ready config differs from the planned fingerprint $FINGERPRINT"; exit 1; }
+          n=$(for _ in $(seq 12); do curl -s -m 5 "$url/whoami" | jq -r .instance; done | sort -u | tee /dev/stderr | wc -l)
+          [ "$n" -ge 2 ] || { echo "::error::only $n copy answered"; exit 1; }
+          echo "url=$url/" >> "$GITHUB_OUTPUT"
+          echo "$ENV_NAME: $url/ runs $EXPECT_DIGEST, config=$FINGERPRINT, $n copies" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 2 GB disk quota, ~250 MB an image. Removes this app's images that no
+      # container uses; `docker rmi` without -f refuses any image in use, so
+      # the other environment's image is safe.
+      - name: tidy old app images
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/catshop-lab05"
+          docker image ls --digests --format '{{.Repository}}@{{.Digest}}' "$repo" | sort -u | while read -r ref; do
+            [ "$ref" = "$TF_VAR_image" ] && continue
+            if docker rmi "$ref" >/dev/null 2>&1; then echo "removed $ref"; else echo "kept $ref (in use)"; fi
+          done
+          docker system df
+
+  # ── the suite, against the deployment ────────────────────────────────────
+  qa:
+    name: qa (against integration)
+    needs: [resolve, integration]
+    if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.integration.result == 'success'
+    # packages: read is for lab 3's own job in _qa.yml, which this call skips;
+    # GitHub checks a called workflow's permissions before it decides what runs.
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/_qa.yml
+    with:
+      image: ${{ needs.resolve.outputs.ref }}          # the same name@sha256 the deploy jobs got
+      base_url: ${{ needs.integration.outputs.url }}
+      suite: lab-05/qa
+      env_name: integration
+      break_on_purpose: ${{ github.event_name == 'workflow_dispatch' && inputs.qa_break }}
+
+  # ── bonus: the environment that is not an environment ────────────────────
+  sign-off:
+    name: sign-off (release-review, deploys nothing)
+    # after prod-gate: naming release-review before its rule was read could make
+    # GitHub create it with no rule
+    needs: [resolve, prod-gate, integration, qa]
+    if: >-
+      always() && vars.RELEASE_REVIEW_GATE == 'on' && github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' && needs.prod-gate.result == 'success' && needs.qa.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release-review
+    permissions: {}
+    steps:
+      - env:
+          REF: ${{ needs.resolve.outputs.ref }}
+          URL: ${{ needs.integration.outputs.url }}
+          FP: ${{ needs.integration.outputs.fingerprint }}
+        run: |
+          {
+            echo "### Release approved for prod"
+            echo "- artifact: \`$REF\`"
+            echo "- tested on: $URL (config $FP), QA green"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── production ───────────────────────────────────────────────────────────
+  # Never on a pull request: the prod Environment's protection rule would
+  # stop this job whatever it was going to do, a plan included, and every PR
+  # would sit waiting for a human to approve a diff.
+  prod:
+    name: prod
+    needs: [resolve, prod-gate, integration, qa, sign-off]
+    if: >-
+      always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      needs.resolve.result == 'success' && needs.prod-gate.result == 'success' &&
+      needs.integration.result == 'success' && needs.qa.result == 'success' &&
+      (needs.sign-off.result == 'success' || needs.sign-off.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: prod
+      url: ${{ steps.answer.outputs.url }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    defaults:
+      run:
+        working-directory: lab-05/envs/prod
+    env:
+      ENV_NAME: prod
+      EXPECT_DIGEST: ${{ needs.resolve.outputs.digest }}
+      TF_VAR_image: ${{ needs.resolve.outputs.ref }}
+      TF_VAR_cat_greeting: ${{ vars.CAT_GREETING }}
+    steps: *deploy

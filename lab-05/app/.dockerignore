@@ -1,0 +1,4 @@
+# The build context is lab-05/app; only these two files belong in the image.
+*
+!app.py
+!requirements.txt
