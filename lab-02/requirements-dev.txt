@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest==8.3.4
+# Fakes the partner at the HTTP layer for the /price tests: requests really sends,
+# raise_for_status() and .json() really run, but nothing leaves the machine.
+responses==0.25.3

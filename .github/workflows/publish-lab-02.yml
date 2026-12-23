@@ -1,0 +1,263 @@
+# Lab 2 · test → build → publish, for the catshop app in lab-02/.
+#
+#   test      the pytest suite. Nothing below it can start unless it is green.
+#   partner   bonus: /price against WireMock 3.6.0 serving partner/mappings/
+#   publish   builds the image ONCE and pushes it to GHCR. Push events only.
+#   verify    pulls that digest anonymously, runs it on 8080, checks the label,
+#             and hands over published.txt as an artifact.
+#   dockerhub bonus: copies the same manifest to Docker Hub. Cannot block anything.
+name: publish-lab-02
+
+on:
+  push:
+    branches: [lab-02]
+    paths:
+      - "lab-02/**"
+      - ".github/workflows/publish-lab-02.yml"
+      # committing the pipeline's own outputs must not build a new image
+      - "!lab-02/published.txt"
+      - "!lab-02/CACHE.md"
+  pull_request:
+    branches: [main]
+    paths:
+      - "lab-02/**"
+      - ".github/workflows/publish-lab-02.yml"
+  workflow_dispatch:
+    inputs:
+      break_health:
+        description: "Experiment: break /health inside the runner before the suite runs"
+        type: boolean
+        default: false
+
+# Least privilege for every job: read the repository, nothing else. A job that
+# needs more asks for it in its own permissions block.
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/ddanyliuk18/catshop-lab02
+  # Part of every cache key. Bumping it gives a cold run without deleting anything.
+  # v1 was the 403 run: pip cache saved, layer cache never written. v2 is the
+  # measured cold run, and its re-run is the warm one.
+  CACHE_VERSION: v2
+
+defaults:
+  run:
+    working-directory: lab-02
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # pip's download cache. The key changes when either requirements file changes,
+      # so new dependencies are never served from a stale cache.
+      - uses: actions/cache@v4
+        id: pip-cache
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py3.12-${{ env.CACHE_VERSION }}-${{ hashFiles('lab-02/requirements.txt', 'lab-02/requirements-dev.txt') }}
+
+      - name: Install the app and the suite's dependencies
+        run: |
+          python -m pip install -r requirements-dev.txt
+          echo "pip cache exact hit: ${{ steps.pip-cache.outputs.cache-hit || 'false' }}" >> "$GITHUB_STEP_SUMMARY"
+
+      # Only on a manual run with break_health ticked: the same one-line mutation the
+      # grader uses, applied to the runner's checkout. The repository is not changed.
+      - name: "Experiment: break /health"
+        if: github.event_name == 'workflow_dispatch' && inputs.break_health
+        run: |
+          sed -i 's|return "ok\\n"|return "broken\\n", 500|' app.py
+          grep -n 'broken' app.py
+
+      - name: Run the suite
+        run: python -m pytest -q --durations=5
+
+  partner:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Restore only: `test` saves this key, and two jobs saving it at once race.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py3.12-${{ env.CACHE_VERSION }}-${{ hashFiles('lab-02/requirements.txt', 'lab-02/requirements-dev.txt') }}
+
+      - run: python -m pip install -r requirements-dev.txt
+
+      # Started after checkout, so the mappings directory exists when it is mounted.
+      - name: Start WireMock with the partner's stubs
+        run: |
+          docker run -d --name partner -p 9090:8080 \
+            -v "$PWD/partner/mappings:/home/wiremock/mappings:ro" \
+            wiremock/wiremock:3.6.0
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:9090/__admin/mappings >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://localhost:9090/__admin/mappings | python -m json.tool | head -20
+
+      - name: /price against the stub
+        env:
+          PARTNER_STUB_URL: http://localhost:9090
+        run: python -m pytest -q -m wiremock -rA
+
+  publish:
+    # The gate: this job cannot start unless `test` succeeded. A red suite does not
+    # skip a step here - the job never exists.
+    needs: test
+    # Pull requests (a fork's included) run the tests and stop here.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    # The fix for the 403. GITHUB_TOKEN existed in the first run and logged in fine,
+    # but the workflow's `permissions:` gave it only contents: read, so it could not
+    # create or write a package. Only this job gets the write scope.
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # One name per build: the commit, then the run and the attempt, so even a
+      # re-run of the same commit gets a tag of its own and nothing is overwritten.
+      - id: tag
+        run: echo "tag=sha-${GITHUB_SHA::12}-r${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: lab-02
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          # one manifest, one digest: no attestation index wrapped around it
+          provenance: false
+          # Docker layer cache, kept in the registry next to the image.
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ env.CACHE_VERSION }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ env.CACHE_VERSION }},mode=max
+
+      - name: The digest this run published
+        run: |
+          echo "tag:    ${IMAGE}:${{ steps.tag.outputs.tag }}"
+          echo "digest: ${{ steps.build.outputs.digest }}"
+          echo "ref:    ${IMAGE}@${{ steps.build.outputs.digest }}"
+          {
+            echo "### Published"
+            echo '```'
+            echo "${IMAGE}@${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    # Asks of the registry what the grader will ask: pulled by digest, with no login.
+    needs: publish
+    runs-on: ubuntu-24.04
+    env:
+      REF: ghcr.io/ddanyliuk18/catshop-lab02@${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pull by digest, anonymously
+        run: |
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          docker pull "$REF" || {
+            echo "::error::anonymous pull failed - is the package public?"
+            exit 1
+          }
+
+      - name: The label names this commit, and the commit is in the repository
+        run: |
+          rev=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$REF")
+          echo "org.opencontainers.image.revision=$rev"
+          test "$rev" = "$GITHUB_SHA"
+          git cat-file -e "$rev^{commit}" && echo "commit $rev is in this repository"
+
+      - name: Run it on 8080 and ask it
+        run: |
+          docker run -d --name catshop -p 8080:8080 "$REF"
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8080/health && break
+            sleep 1
+          done
+          test "$(curl -fsS http://localhost:8080/health)" = "ok"
+          curl -fsS http://localhost:8080/visits
+          curl -fsS http://localhost:8080/visits | grep -q '"visits":2'
+
+      - name: published.txt
+        run: |
+          printf '%s\n' "$REF" > published.txt
+          cat published.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: published-txt
+          path: lab-02/published.txt
+          if-no-files-found: error
+
+  dockerhub:
+    # Bonus. Runs only once DOCKERHUB_USERNAME is set as a repository variable, and
+    # continue-on-error means a Docker Hub problem never turns the run red.
+    needs: publish
+    if: vars.DOCKERHUB_USERNAME != ''
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read      # read the source manifest, even while the package is private
+    defaults:
+      run:
+        working-directory: .   # this job has no checkout, so there is no lab-02/
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # No second build: the manifest GHCR already holds is copied. By default imagetools
+      # wraps a single manifest in a new OCI index, so the Docker Hub tag got a digest of
+      # its own (run 50714072051). --prefer-index=false pushes the manifest as it is, and
+      # the last line proves the tag on Docker Hub resolves to the very digest GHCR has.
+      - name: Copy the published manifest to Docker Hub
+        env:
+          SRC: ghcr.io/ddanyliuk18/catshop-lab02@${{ needs.publish.outputs.digest }}
+          DST: docker.io/${{ vars.DOCKERHUB_USERNAME }}/catshop-lab02:${{ needs.publish.outputs.tag }}
+          WANT: ${{ needs.publish.outputs.digest }}
+        run: |
+          docker buildx imagetools create --prefer-index=false --tag "$DST" "$SRC"
+          got=$(docker buildx imagetools inspect "$DST" --format '{{.Manifest.Digest}}')
+          echo "GHCR: $WANT"
+          echo "Hub:  $got"
+          test "$got" = "$WANT"
