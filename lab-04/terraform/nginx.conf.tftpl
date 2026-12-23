@@ -1,0 +1,42 @@
+# The proxy's configuration, rendered by templatefile() in main.tf.
+# Nothing here names a web copy: the server lines come from the resource, so
+# raising web_count adds one without anyone editing this file.
+
+# Docker's embedded DNS. The upstream names are resolved again every 5 s
+# instead of once at start-up. A copy that is replaced comes back on a new
+# address, and a proxy holding the old one would never find it again.
+resolver 127.0.0.11 valid=5s ipv6=off;
+
+upstream web {
+    zone web 64k;   # shared memory: required for `resolve`
+%{ for name in backends ~}
+    server ${name}:${backend_port} resolve max_fails=1 fail_timeout=5s;
+%{ endfor ~}
+}
+
+server {
+    listen 80;
+    default_type text/plain;
+
+    # Which copy answered, for anyone looking at the headers.
+    add_header X-Upstream $upstream_addr always;
+
+    location / {
+        proxy_pass http://web;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # A copy that is down is an error, and an error means: try the next
+        # copy, inside the same request, before the caller ever sees it.
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+        proxy_next_upstream_tries 0;
+
+        # What makes that retry arrive in time. A stopped container's address
+        # often does not refuse: nothing answers, and the default timeout is
+        # 60 s. With 1 s the retry happens while the caller is still waiting.
+        proxy_connect_timeout 1s;
+        proxy_read_timeout    5s;
+    }
+}

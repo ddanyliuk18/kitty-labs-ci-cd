@@ -5,3 +5,23 @@ __pycache__/
 data/
 *.dump
 .DS_Store
+
+# Terraform (lab 4 onward). The state holds every attribute in plain text,
+# the database password included, so no state file is ever committed. It lives
+# on the course server.
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+# Local overrides and variable files: where a credential would end up.
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.tfvars
+*.tfvars.json
+.terraformrc
+terraform.rc
