@@ -3,10 +3,17 @@
 Every query sums over `copy`. Each copy counts in its own memory, so a rate that
 is not summed over `copy` gives two answers and neither one is the environment's.
 
-**Where the numbers come from.** The course platform has none of my data yet. The
-signer answers `403 account … is not on the roster`, so nothing of lab 5 or lab 6
-has been deployed to the course box (see `lab-05/PROMOTION.md`). Every figure
-below is **LOCAL**:
+**Where the numbers come from.** Two places, and every table keeps them apart.
+
+**COURSE**: the course platform, `https://grizik.tech/obs`, scraping my real stack on the course box.
+That stack is lab 6's image `sha256:da79f1f1d8ce…`, put in integration and prod by run 51417948462.
+The same visitors as below come from `lab-06/obs/load.py`, run on my laptop against
+`https://grizik.tech/ddanyliuk18` through Caddy, with `SESSIONS_PER_S=1` and `BOOM_EVERY=25`, from
+19:42:52 to 19:49:55 UTC on 2026-12-23. Every course query is evaluated at **2026-12-23T19:49:50Z**,
+over the five minutes before it, so the whole window is under load. The raw answers are in
+`lab-06-evidence/server/11-course-promql-2026-12-23T19-49-50Z.txt`, outside the repository.
+
+**LOCAL**, the rehearsal from before I had access:
 
 - the lab-5 stack with this branch's image, applied by the same Terraform roots
   on Docker Desktop: two environments, two copies each, one edge on `127.0.0.1`;
@@ -18,10 +25,8 @@ below is **LOCAL**:
   `/ready`, and sometimes mistypes a URL (404). In integration, every 25th visitor
   also asks for `/boom` (500).
 
-All three queries are evaluated at **2026-12-22T15:30:05Z**, over the five
-minutes before it. The course rows say **PENDING**. They get filled in from
-`https://grizik.tech/obs/vmui/` after the first green run of the pipeline on the
-course box.
+The local queries are evaluated at **2026-12-22T15:30:05Z**, over the five
+minutes before it.
 
 First, did anything arrive. `scrape_samples_scraped`, not `up`:
 
@@ -31,10 +36,10 @@ scrape_samples_scraped{student="ddanyliuk18"}
 
 | env/copy | local | course |
 |---|---|---|
-| integration/0 | 40 | PENDING |
-| integration/1 | 41 | PENDING |
-| prod/0 | 39 | PENDING |
-| prod/1 | 39 | PENDING |
+| integration/0 | 40 | 41 |
+| integration/1 | 41 | 40 |
+| prod/0 | 39 | 39 |
+| prod/1 | 39 | 39 |
 
 Integration has one or two series more than prod. Those are the `/boom` 500
 series, which only integration has.
@@ -58,10 +63,12 @@ alert, is written against:
   sum by (env) (rate(app_requests_total{student="ddanyliuk18", route!="/health"}[5m]))
 ```
 
-| env | errors/s (local) | 5xx in 5 min | requests in 5 min (no probes) | error ratio (local) | course |
-|---|---|---|---|---|---|
-| integration | 0.0367 | 11 | 1266 | **0.87 %** | PENDING |
-| prod | 0 | 0 | 1061 | **0 %** | PENDING |
+| env | errors/s | 5xx in 5 min | requests in 5 min (no probes) | error ratio |
+|---|---|---|---|---|
+| integration, local | 0.0367 | 11 | 1266 | **0.87 %** |
+| integration, **course** | 0.0300 | 9 | 1127 | **0.80 %** |
+| prod, local | 0 | 0 | 1061 | **0 %** |
+| prod, **course** | 0 | 0 | 841 | **0 %** |
 
 - **The frequency and the share answer different questions.** 0.037 errors per
   second sounds like nothing. As a share it is almost 1 in 100 visitors, and that
@@ -80,10 +87,15 @@ sum by (env, status) (increase(app_requests_total{student="ddanyliuk18", status=
 ```
 
 ```
-{env="integration", status="404"}  31
-{env="integration", status="500"}  11      <- = increase(app_errors_total) = 11
-{env="prod",        status="404"}  26
+local   {env="integration", status="404"}  31
+        {env="integration", status="500"}  11      <- = increase(app_errors_total) = 11
+        {env="prod",        status="404"}  26
+course  {env="integration", status="404"}  21
+        {env="integration", status="500"}   9      <- = increase(app_errors_total) = 9
+        {env="prod",        status="404"}  27
 ```
+
+On the course box too, the error counter equals the 500s and ignores the 404s.
 
 ## 2 · p95 latency, from the histogram
 
@@ -92,10 +104,37 @@ histogram_quantile(0.95,
   sum by (le, env) (rate(app_request_seconds_bucket{student="ddanyliuk18"}[5m])))
 ```
 
-| env | p95 (local) | p50 (local) | mean = sum/count (local) | course |
-|---|---|---|---|---|
-| integration | **66.0 ms** | 0.90 ms | 11.0 ms | PENDING |
-| prod | **66.2 ms** | 0.74 ms | 11.7 ms | PENDING |
+| env | p95 | p50 | mean = sum/count |
+|---|---|---|---|
+| integration, local | **66.0 ms** | 0.90 ms | 11.0 ms |
+| integration, **course** | **228 ms** | 0.97 ms | 45.7 ms |
+| prod, local | **66.2 ms** | 0.74 ms | 11.7 ms |
+| prod, **course** | **241 ms** | 0.78 ms | 58.3 ms |
+
+**On the course box** the answer changes in size, not in kind. Both p95s fall in the bucket
+`(0.1, 0.25]`:
+
+```
+le       integration   prod      (requests/s at or under le, course)
+0.05     3.027         2.173
+0.1      3.267         2.347     <- 87.0 % and 83.7 %: p95 is above 100 ms
+0.25     3.620         2.683     <- 96.4 % and 95.7 %
++Inf     3.757         2.803
+```
+
+- Prod's 241 ms against integration's 228 ms is again a point interpolated inside a bucket 150 ms
+  wide. So "prod has the worse p95" is not a finding.
+- The real finding is the shift. Locally nothing took longer than 100 ms; on the course box 13 % of
+  integration's and 16 % of prod's requests did.
+- The medians are the same as locally (about 1 ms), so the fast routes did not get slower. The slow
+  end did.
+- My guess, not measured: it is `/visits`, a Postgres write per visitor, on a shared machine and
+  disk. The metric has no `route` label, and I cannot read the course box's container logs myself
+  (the grader's `logs` section can), so I cannot split the tail by route there as I did locally.
+- It also confirms the bucket problem described below. On the course box p95 lands in the widest
+  bucket of all, `(0.1, 0.25]`.
+
+The local detail:
 
 **Which environment has the worst p95, and is it real?** Neither, and no. Both
 numbers fall inside the same bucket, `(0.05, 0.1]`. The cumulative buckets put
@@ -167,10 +206,17 @@ traffic should show it:
   sum by (env) (rate(app_requests_total{student="ddanyliuk18", route="/visits", status="200"}[5m]))
 ```
 
-| env | pages per visit (local) | expected | course |
+| env | pages per visit (local) | pages per visit (**course**) | expected |
 |---|---|---|---|
-| integration | **2.996** | 3 | PENDING |
-| prod | **2.000** | 2 | PENDING |
+| integration | **2.996** | **2.885** (730 `/cats` 200 / 253 `/visits`) | 3 |
+| prod | **2.000** | **2.025** (478 / 236) | 2 |
+
+On the course box the configuration still shows through the traffic: about 3 against about 2. That
+the course numbers are not exactly 3 and 2 I did not measure an explanation for. Two candidates:
+
+- sessions that straddle the edge of the 5-minute window, which can count a visit without its pages,
+  or pages without their visit;
+- in `load.py`, any page that does not come back `200` ends that visitor's session early.
 
 Why this one: `/ready` hashes prove the configuration *differs*. This query shows
 what the difference *does* to the work each environment serves. For the same
@@ -187,9 +233,12 @@ rate(app_requests_total{student="ddanyliuk18", env="prod", route="/cats"}[5m])
 ```
 
 ```
-{copy="0", env="prod", method="GET", route="/cats", status="200"}  1.010
-{copy="1", env="prod", method="GET", route="/cats", status="200"}  1.003
-sum by (env) (...)                                         prod   2.013
+local   {copy="0", env="prod", method="GET", route="/cats", status="200"}  1.010
+        {copy="1", env="prod", method="GET", route="/cats", status="200"}  1.003
+        sum by (env) (...)                                         prod   2.013
+course  {copy="0", env="prod", method="GET", route="/cats", status="200"}  0.817
+        {copy="1", env="prod", method="GET", route="/cats", status="200"}  0.777
+        sum by (env) (...)                                         prod   1.593
 ```
 
 Two answers, and neither is prod's request rate. The balancer is close to even
@@ -206,7 +255,9 @@ count({student="ddanyliuk18", request_id!=""})
 
 `app_requests_total` 31, `app_request_seconds_bucket` 52 (13 per copy),
 `_sum`/`_count`/`app_errors_total` 4 each. **187 series in all**, against the
-grader's warning line of 400. **0** series carry a `request_id` label.
+grader's warning line of 400. **0** series carry a `request_id` label. The course
+platform gives the same counts: 31, 52, 4, 4, 4, **187 series**, **0** with
+`request_id`.
 
 Raw output: `lab-06-evidence/local/11-queries-steady-LOCAL.txt`, outside the
 repository.
