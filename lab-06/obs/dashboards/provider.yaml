@@ -1,0 +1,10 @@
+# Provisioned, like the datasource: the dashboard is a file in the repository,
+# not a row in Grafana's database that `docker compose down -v` deletes.
+apiVersion: 1
+providers:
+  - name: catshop
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

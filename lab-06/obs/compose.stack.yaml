@@ -1,0 +1,50 @@
+# LOCAL rehearsal only: the given platform (compose.yaml, unchanged), pointed at
+# the lab-5 stack on this laptop, with a provisioned dashboard and an alert
+# evaluator. Nothing here runs on the course server.
+#
+#   docker compose -f compose.yaml -f compose.stack.yaml up -d
+#   open http://127.0.0.1:3000/d/catshop      the dashboard
+#   open http://127.0.0.1:8428/vmui/          the query window
+#   open http://127.0.0.1:8880/vmalert/groups the alert rules and their state
+#
+# Every port is bound to 127.0.0.1: the given file publishes 8428 and 3000 on
+# every interface, and its Grafana gives anonymous visitors the Admin role. On
+# a laptop in a shared network that is a dashboard anybody on the Wi-Fi can
+# edit.
+services:
+  platform:
+    volumes: !override
+      - ./scrape.stack.yml:/etc/vm/scrape.yml:ro
+    ports: !override ["127.0.0.1:8428:8428"]
+    # joins the front door's network: the same position as the course
+    # scraper, which reaches the door without going through Caddy
+    networks: [default, stack]
+
+  grafana:
+    ports: !override ["127.0.0.1:3000:3000"]
+    volumes: !override
+      - ./grafana:/etc/grafana/provisioning/datasources:ro
+      - ./dashboards/provider.yaml:/etc/grafana/provisioning/dashboards/provider.yaml:ro
+      - ./dashboards/catshop.json:/var/lib/grafana/dashboards/catshop.json:ro
+
+  # Evaluates lab-06/alerts.yml against the platform every 15 s. There is no
+  # Alertmanager, so nothing is sent anywhere (-notifier.blackhole); the state
+  # of each alert is on :8880 and, written back as the ALERTS series, in vmui.
+  vmalert:
+    image: victoriametrics/vmalert:v1.157.0
+    depends_on: [platform]
+    command:
+      - -datasource.url=http://platform:8428
+      - -remoteWrite.url=http://platform:8428
+      - -remoteRead.url=http://platform:8428
+      - -rule=/etc/vmalert/alerts.yml
+      - -evaluationInterval=15s
+      - -notifier.blackhole
+    volumes:
+      - ../alerts.yml:/etc/vmalert/alerts.yml:ro
+    ports: ["127.0.0.1:8880:8880"]
+
+networks:
+  stack:
+    external: true
+    name: ${STACK_NETWORK:-l6t-edge}
