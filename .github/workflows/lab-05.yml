@@ -381,7 +381,7 @@ jobs:
           echo "environment $ENV_NAME: DB_PASSWORD=$HAS_DB_PASSWORD APP_SECRET=$HAS_APP_SECRET CAT_GREETING=$HAS_CAT_GREETING"
           echo "CAT_GREETING (a variable, so it may be printed): $TF_VAR_cat_greeting"
           [ "$HAS_DB_PASSWORD" = true ] && [ "$HAS_APP_SECRET" = true ] && [ "$HAS_CAT_GREETING" = true ] || {
-            echo "::error::Settings -> Environments -> $ENV_NAME is missing a secret or the variable (see lab-05/ENVIRONMENTS.md)"; exit 1; }
+            echo "::error::Settings -> Environments -> $ENV_NAME is missing a secret or the variable (see lab-05/RUNBOOK.md, section 1)"; exit 1; }
 
       - id: cert
         uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
