@@ -100,3 +100,9 @@ variable "app_secret" {
     error_message = "app_secret: at least 20 characters. Empty means the environment secret APP_SECRET is missing."
   }
 }
+
+variable "allow_boom" {
+  description = "Lab 6: serve /boom, a 500 on purpose, so the error counter can be seen to move. Integration only."
+  type        = bool
+  default     = false
+}

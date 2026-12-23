@@ -5,10 +5,12 @@
 # another image (lab 5 calls it once per environment). It is handed what to test; it
 # never builds anything and never knows a tag.
 #
-# Lab 5 adds one mode and changes none: with `base_url` empty (the default) the job
-# below is lab 3's, line for line. With `base_url` set, nothing is stood up on the
-# runner: the `deployed` job drives the suite in `suite` against that deployment, and
-# the deployment must be running exactly `image`'s digest.
+# Lab 5 calls it once, against integration, before prod (not once per environment,
+# as the lab 3 line above expected). It adds one mode and changes none: with
+# `base_url` empty (the default) the job below is lab 3's, line for line. With
+# `base_url` set, nothing is stood up on the runner: the `deployed` job drives the
+# suite in `suite` against that deployment, and the deployment must be running
+# exactly `image`'s digest.
 name: _qa
 
 on:

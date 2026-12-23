@@ -5,7 +5,7 @@
 #
 # The server lines come from the same number the app copies are created with
 # (replicas = count), so raising replicas adds a line without anybody editing
-# this file. Lab 6 adds one /metrics/<n> route per copy from the same loop.
+# this file. Lab 6 adds one /metrics/<n> route per copy from the same number.
 
 # Docker's DNS. app-<n> is re-resolved every 2 s, so a copy replaced on a new
 # address (every deploy, see create_before_destroy) is found again quickly.
@@ -27,12 +27,42 @@ upstream app {
 server {
     listen 80;
     default_type text/plain;
+    server_tokens off;
 
     # The container's own liveness, for docker's healthcheck only. Not the
     # environment's /health: that one goes to the app, below.
     location = /proxy-health {
         access_log off;
         return 200 "proxy ${env} ok\n";
+    }
+
+    # ── lab 6: one scrape target per COPY ───────────────────────────────────
+    # Generated from range(replicas), the same list the upstream above comes
+    # from. Each route names ONE copy by its own alias, app-<n>, never the pool:
+    # each copy counts in its own memory, and a scrape through the balancer
+    # reads copy 0's counters, then copy 1's, and a counter that goes down is
+    # read as a restart. The variable makes nginx resolve the name per request
+    # (and start before the copy exists); with a variable, the URI written here
+    # replaces the request's, so the app is asked for /metrics.
+    # Exact matches: /metrics/0/ or /metrics/00 is not a copy.
+%{ for i in range(replicas) ~}
+    location = /metrics/${i} {
+        set $copy_${i} app-${i};
+        proxy_pass http://$copy_${i}:${app_port}/metrics;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 1s;
+        proxy_read_timeout    5s;
+        # no proxy_next_upstream: if this copy is down, the scrape must fail,
+        # not quietly read the other copy's counters under this copy's name.
+    }
+%{ endfor ~}
+
+    # Anything else under /metrics: an unknown copy (/metrics/7), the bare
+    # path, a trailing slash. 404 from here, so it never falls through to the
+    # balanced pool below and never reaches the app as a 500.
+    location /metrics {
+        return 404 "no such copy in ${env}\n";
     }
 
     location / {
@@ -49,6 +79,8 @@ server {
         proxy_connect_timeout 1s;
         proxy_read_timeout    10s;
 
-        add_header X-Upstream $upstream_addr always;
+        # (lab 5 returned the chosen copy's address in an X-Upstream header;
+        # lab 6 removed it: it told the internet the containers' private
+        # addresses, and /whoami already says which copy answered.)
     }
 }

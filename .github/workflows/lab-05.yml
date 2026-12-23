@@ -1,6 +1,6 @@
 # Lab 5: two environments, one artifact.
 #
-#   build ──> resolve (ONE digest) ──> edge ──> integration ──> qa ──> [sign-off] ──> prod
+#   build ──> resolve (ONE digest) ──> edge ──> integration ──> qa ──> [sign-off] ──> prod ──> observe
 #                       └──> prod-gate (reads prod's protection rule) ──────────────────┘
 #
 # build      the only job that makes an image, once, pushed to GHCR
@@ -15,6 +15,8 @@
 #            when the repository variable RELEASE_REVIEW_GATE is "on"
 # prod       GitHub Environment "prod" (required reviewer, main only),
 #            state lab-05-prod, never on a pull request
+# observe    lab 6: the course platform holds samples from all four copies,
+#            and no series carries a request_id label
 #
 # A pull request builds, plans edge and integration, and applies nothing.
 # A push to main applies. Credentials: OIDC only, through the course actions.
@@ -381,7 +383,7 @@ jobs:
           echo "environment $ENV_NAME: DB_PASSWORD=$HAS_DB_PASSWORD APP_SECRET=$HAS_APP_SECRET CAT_GREETING=$HAS_CAT_GREETING"
           echo "CAT_GREETING (a variable, so it may be printed): $TF_VAR_cat_greeting"
           [ "$HAS_DB_PASSWORD" = true ] && [ "$HAS_APP_SECRET" = true ] && [ "$HAS_CAT_GREETING" = true ] || {
-            echo "::error::Settings -> Environments -> $ENV_NAME is missing a secret or the variable (see lab-05/ENVIRONMENTS.md)"; exit 1; }
+            echo "::error::Settings -> Environments -> $ENV_NAME is missing a secret or the variable (see lab-05/RUNBOOK.md, section 1)"; exit 1; }
 
       - id: cert
         uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@b6b1126e8d5c5b2785b4821442c25aa52a9e14f1 # v1
@@ -546,3 +548,42 @@ jobs:
       TF_VAR_image: ${{ needs.resolve.outputs.ref }}
       TF_VAR_cat_greeting: ${{ vars.CAT_GREETING }}
     steps: *deploy
+
+  # ── lab 6: the platform is collecting, and only the platform ─────────────
+  # The QA suite above already asked, through Caddy, for every /metrics URL and
+  # was refused. This asks the other half: did the course platform get all four
+  # copies. It reads the platform's open query API, so it needs no credential
+  # and no permission. Polls for up to three minutes: a deploy restarts every
+  # copy, the platform scrapes every 30 s and hides the newest 30 s.
+  observe:
+    name: observe (the platform has all four copies)
+    needs: [prod]
+    if: always() && needs.prod.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions: {}
+    env:
+      OBS: https://grizik.tech/obs
+      LOGIN: ${{ github.repository_owner }}
+    steps:
+      - name: scrape_samples_scraped > 0 for integration/0, integration/1, prod/0, prod/1
+        run: |
+          want="integration/0 integration/1 prod/0 prod/1"
+          q="scrape_samples_scraped{student=\"$LOGIN\"} > 0"
+          got=""
+          for i in $(seq 18); do
+            got=$(curl -s -m 10 -G "$OBS/api/v1/query" --data-urlencode "query=$q" \
+              | jq -r '[.data.result[] | "\(.metric.env)/\(.metric.copy)"] | sort | join(" ")' 2>/dev/null || true)
+            echo "try $i: ${got:-nothing yet}"
+            [ "$got" = "$want" ] && break
+            sleep 10
+          done
+          [ "$got" = "$want" ] || { echo "::error::the platform has '${got:-nothing}', not '$want'"; exit 1; }
+          # A label nobody can bound must not be here: one series per request.
+          bad=$(curl -s -m 10 -G "$OBS/api/v1/query" \
+            --data-urlencode "query=count({student=\"$LOGIN\", request_id!=\"\"}) or vector(0)" | jq -r '.data.result[0].value[1]')
+          series=$(curl -s -m 10 -G "$OBS/api/v1/query" \
+            --data-urlencode "query=count({student=\"$LOGIN\"})" | jq -r '.data.result[0].value[1]')
+          echo "series with a request_id label: $bad; series in all: $series"
+          [ "$bad" = 0 ] || { echo "::error::request_id is a label on $bad series"; exit 1; }
+          echo "platform: $want deliver samples; $series series, none labelled by request_id" | tee -a "$GITHUB_STEP_SUMMARY"

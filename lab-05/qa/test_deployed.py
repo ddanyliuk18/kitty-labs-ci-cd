@@ -13,6 +13,7 @@ Nothing here knows a secret. Everything compared is what app.py serves anyway.
 import os
 import re
 import time
+import uuid
 
 import pytest
 import requests
@@ -102,3 +103,36 @@ def test_catalogue_pages_by_the_environment_setting():
 
 def test_unknown_path_is_404_not_a_catch_all():
     assert get("/definitely-not-a-route").status_code == 404
+
+
+# ── lab 6: what a visitor must and must not see ──────────────────────────────
+# Run from the runner, through Caddy, these requests are exactly the internet.
+# The X-Forwarded-For header is ALSO set here, so the same tests hold when the
+# suite is pointed at a front door with no Caddy in front of it (the local
+# rehearsal): with the header set, the edge's rule must refuse, everywhere.
+FORWARDED = {"X-Forwarded-For": "203.0.113.9"}
+METRICS_PATHS = ["/metrics/0", "/metrics/1", "/metrics", "/metrics/", "/metrics/7"]
+
+
+@pytest.mark.parametrize("path", METRICS_PATHS)
+def test_metrics_are_refused_to_the_internet(path):
+    r = get(path, headers=FORWARDED)
+    assert r.status_code in (401, 403, 404), f"{path} answered {r.status_code} to a forwarded request"
+    assert "app_requests_total" not in r.text
+
+
+@pytest.mark.skipif(not BASE.startswith("https://"), reason="only behind Caddy is a bare request a request from the internet")
+@pytest.mark.parametrize("path", METRICS_PATHS[:2])
+def test_metrics_are_refused_without_any_header_behind_caddy(path):
+    assert get(path).status_code in (401, 403, 404)
+
+
+def test_request_id_is_kept_and_returned():
+    rid = f"qa-{uuid.uuid4().hex[:12]}"
+    assert get("/cats", headers={"X-Request-ID": rid}).headers.get("X-Request-ID") == rid
+    made = get("/cats").headers.get("X-Request-ID", "")
+    assert re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", made), f"no usable request id was made: {made!r}"
+
+
+def test_a_bad_page_number_is_the_callers_mistake():
+    assert get("/cats", params={"page": "abc"}).status_code == 400
