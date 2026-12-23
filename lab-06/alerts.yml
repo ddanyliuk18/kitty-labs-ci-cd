@@ -1,0 +1,78 @@
+# Lab 6 · alerts. Rules in the Prometheus format, evaluated LOCALLY by vmalert
+# (obs/compose.stack.yaml); the course platform evaluates nothing of ours.
+#
+# Every expression aggregates over `copy`: two copies count separately, and an
+# alert on one copy's numbers is an alert on half the traffic.
+#
+# Who gets woken up:
+#   severity: page    a human, now. Users are getting errors, and it is not
+#                     going away by itself (for: 2m filters one bad deploy
+#                     second, a restart, a single unlucky scrape).
+#   severity: ticket  a human, tomorrow. Something is wrong with what we can SEE
+#                     or with how slow we are, but nobody is failing yet.
+groups:
+  - name: catshop
+    interval: 15s
+    rules:
+      # The one that pages. A RATIO, not a rate: 5 errors a second is a
+      # disaster at 10 requests a second and noise at 10 000. Probes are left
+      # out of the denominator: the docker healthcheck answers /health every
+      # 5 s whether or not anybody is using the shop, and would dilute a real
+      # outage into a small percentage on a quiet night. A 404 is not in the
+      # numerator: app_errors_total counts 5xx only, so people guessing at URLs
+      # page nobody.
+      - alert: CatshopErrorRatioHigh
+        expr: |
+          (
+            sum by (student, env) (rate(app_errors_total[5m]))
+          /
+            sum by (student, env) (rate(app_requests_total{route!="/health"}[5m]))
+          ) > 0.05
+          and
+          sum by (student, env) (rate(app_requests_total{route!="/health"}[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.env }}: {{ $value | humanizePercentage }} of requests answered 5xx over 5m"
+          description: >-
+            More than 5% of non-probe requests in {{ $labels.env }} failed for two minutes.
+            Start from the JSON logs: level=error lines carry the request_id and exc_type.
+
+      # Not a page: nothing is failing for users, we are blind. scrape_samples_scraped
+      # and not `up`: a 200 with an empty body is up == 1 and zero samples.
+      - alert: CatshopTargetDeliversNothing
+        expr: scrape_samples_scraped{job="catshop"} == 0 or up{job="catshop"} == 0
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.env }}/{{ $labels.copy }}: the scrape delivered no samples"
+
+      # A target that is not one process. A copy that really restarts changes
+      # its start time once; a scrape that lands on a different process each
+      # time changes it on every scrape. Measured in bonus 6 (lab-06/BONUSES.md):
+      # 0 per target normally, 1 after a deploy, 25-32 in five minutes when
+      # /metrics/<n> went through the balancer, while up stayed 1 and the rate
+      # read 482 req/s for a real 4.9. A ticket: the numbers are lies, nobody
+      # is failing because of it.
+      - alert: CatshopTargetIsNotOneProcess
+        expr: changes(process_start_time_seconds{job="catshop"}[5m]) > 2
+        for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.env }}/{{ $labels.copy }}: {{ $value }} different processes answered one target in 5m"
+
+      # Slow, not broken: a ticket. 250 ms is an order of magnitude above what
+      # this app measured locally (p95 in the low milliseconds), and the
+      # histogram has a boundary there, so the alert is not reading an
+      # interpolation between 0.1 and 0.5.
+      - alert: CatshopSlow
+        expr: |
+          histogram_quantile(0.95, sum by (student, env, le) (rate(app_request_seconds_bucket[5m]))) > 0.25
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.env }}: p95 {{ $value | humanizeDuration }} for 10 minutes"

@@ -16,16 +16,40 @@ Nothing here reads a file to decide how to behave and nothing here knows the
 name of a machine. Everything comes from the environment, which is the whole
 reason one image can be two environments.
 
-Do not change this file in lab 5. Lab 6 changes it, and that is lab 6.
+Lab 6 makes it say how it is doing, without changing what any route above
+answers:
+
+    /metrics   HOW IT IS DOING    Prometheus text: requests by route and status,
+                                  errors, a latency histogram, the process
+    /boom      a 500, ON PURPOSE  only where ALLOW_BOOM=1 (integration); elsewhere
+                                  the route does not exist and answers 404
+
+and every line it writes to stdout is one JSON object carrying the request id.
 """
 import hashlib
 import json
+import logging
 import os
+import re
 import socket
+import sys
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, request
+import flask.cli
+from flask import Flask, Response, abort, g, has_request_context, jsonify, request
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    Counter,
+    Histogram,
+    disable_created_metrics,
+    generate_latest,
+)
+from werkzeug.exceptions import HTTPException
+from werkzeug.serving import WSGIRequestHandler
 
 app = Flask(__name__)
 
@@ -58,6 +82,12 @@ IMAGE_DIGEST = os.environ.get("IMAGE_DIGEST", "unknown")
 
 DB_RETRIES = int(os.environ.get("DB_RETRIES", "30"))
 COUNTER_FILE = Path(os.environ.get("COUNTER_FILE", "/tmp/visits.txt"))
+
+# Lab 6. Whether /boom exists. Off unless the environment says "1": a route that
+# fails on purpose is a test fixture, and prod is not where fixtures live. Not
+# part of config_hash() below: that hash is lab 5's contract with the plan's
+# fingerprint, and it describes what the shop is configured with.
+ALLOW_BOOM = os.environ.get("ALLOW_BOOM", "0") == "1"
 
 CATALOGUE = [
     {"sku": "cat-001", "name": "Marsik", "price": 42.0},
@@ -102,6 +132,163 @@ def config_hash():
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
+# ── logging: one JSON object per line, every line ───────────────────────────
+# Nothing ships these anywhere; the pipeline reads them from the container's
+# stdout. So every line has to be parseable on its own, including the ones the
+# server writes at start-up, and every line written while a request is being
+# answered carries that request's id.
+
+# Values that must never reach a log line, whatever an exception message says.
+# Defence in depth: nothing below logs them on purpose.
+_SECRETS = [s for s in (APP_SECRET, urlsplit(DATABASE_URL).password or "") if s]
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _clean(text):
+    text = _ANSI.sub("", str(text))
+    for s in _SECRETS:
+        text = text.replace(s, "[redacted]")
+    return text
+
+
+def current_request_id():
+    return g.get("request_id") if has_request_context() else None
+
+
+class JsonFormatter(logging.Formatter):
+    """level, message, request id, and whatever the call site passed as fields."""
+
+    def format(self, record):
+        line = {
+            "ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+            "level": record.levelname.lower(),
+            "msg": _clean(record.getMessage()),
+            "request_id": getattr(record, "request_id", None) or current_request_id(),
+            "env": APP_ENV,
+            "logger": record.name,
+        }
+        for k, v in (getattr(record, "fields", None) or {}).items():
+            line[k] = _clean(v) if isinstance(v, str) else v
+        if record.exc_info:
+            line["exc_type"] = record.exc_info[0].__name__
+            line["exc"] = _clean(self.formatException(record.exc_info))[-2000:]
+        return json.dumps(line, ensure_ascii=False, default=str)
+
+
+_handler = logging.StreamHandler(sys.stdout)
+_handler.setFormatter(JsonFormatter())
+logging.basicConfig(handlers=[_handler], level=logging.DEBUG if LOG_LEVEL == "debug" else logging.INFO, force=True)
+log = logging.getLogger("catshop")
+
+# The development server writes two things that are not log records: a banner
+# (click.echo, straight to stdout) and one access line per request through the
+# `werkzeug` logger. The banner is switched off; the access line is replaced by
+# the JSON one below, which has the request id and the route in it.
+flask.cli.show_server_banner = lambda *args, **kwargs: None
+
+
+class _QuietHandler(WSGIRequestHandler):
+    def log_request(self, code="-", size="-"):
+        pass
+
+
+# ── metrics ──────────────────────────────────────────────────────────────────
+# Read by the platform from /metrics/<copy>, one target per copy, because each
+# copy counts in its own memory. Every label here has a value set that is known
+# in advance: the route TEMPLATE (never the path), a normalised method, the
+# status code. A request id is not a label: it is in the log line, where one
+# more distinct value costs one string and not one time series.
+disable_created_metrics()   # no *_created series: they double the count and say nothing here
+
+# Seconds, measured inside the app: from the request reaching Flask to the
+# response leaving it. Chosen for this app, not the library defaults (5 ms to
+# 10 s): measured locally, the in-memory routes answer in well under 1 ms and
+# the two routes that open a database connection in 1-6 ms, so the resolution
+# is spent between 1 and 50 ms. Under load /visits (a write and a commit) takes
+# ~30 ms and p95 lands in (0.05, 0.1]: lab-06/QUERIES.md reads that bucket and
+# says what a 0.075 boundary would buy. 2.5 s and 5 s are
+# there for one failure mode: psycopg's connect_timeout=3 when the database
+# does not answer, which lands in (2.5, 5] instead of disappearing into +Inf.
+BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+
+REQUESTS = Counter(
+    "app_requests_total",
+    "Requests answered, by route template, method and response status.",
+    ["route", "method", "status"],
+)
+ERRORS = Counter(
+    "app_errors_total",
+    "Requests answered with a 5xx. A 404 is the caller's mistake, not ours.",
+)
+LATENCY = Histogram(
+    "app_request_seconds",
+    "Time to answer one request, inside the app. Probes (/health) are not in it.",
+    buckets=BUCKETS,
+)
+
+_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+# Routes that are not user traffic. /metrics is not counted at all (a scrape
+# counting itself says nothing); /health is counted, so the counter shows the
+# probes arriving, but kept out of the latency histogram, which has no route
+# label to exclude it by later.
+_NOT_TIMED = {"/health", "/metrics"}
+_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+def _route():
+    rule = request.url_rule
+    return rule.rule if rule is not None else "unmatched"
+
+
+@app.before_request
+def _start():
+    g.start = time.perf_counter()
+    # From the caller when it sent a usable one (the edge sends one on every
+    # request), invented here when it did not, and returned either way.
+    sent = request.headers.get("X-Request-ID", "")
+    g.request_id = sent if _REQUEST_ID.fullmatch(sent) else uuid.uuid4().hex
+    if _route() not in _NOT_TIMED:
+        log.debug("request started", extra={"fields": {"method": request.method, "path": request.path}})
+
+
+@app.after_request
+def _finish(response):
+    route = _route()
+    seconds = time.perf_counter() - g.get("start", time.perf_counter())
+    status = response.status_code
+    response.headers["X-Request-ID"] = g.get("request_id") or ""
+    if route == "/metrics":
+        log.debug("scraped", extra={"fields": {"status": status}})
+        return response
+    method = request.method if request.method in _METHODS else "other"
+    REQUESTS.labels(route=route, method=method, status=str(status)).inc()
+    if status >= 500:
+        ERRORS.inc()
+    if route not in _NOT_TIMED:
+        LATENCY.observe(seconds)
+    level = logging.ERROR if status >= 500 else logging.DEBUG if route == "/health" else logging.INFO
+    log.log(level, "request finished", extra={"fields": {
+        "method": request.method, "route": route, "path": request.path,
+        "status": status, "duration_ms": round(seconds * 1000, 3),
+    }})
+    return response
+
+
+@app.errorhandler(HTTPException)
+def _http_error(exc):
+    """404, 405, 400 ... stay what they are. They are answers, not failures."""
+    return jsonify(error=exc.name, status=exc.code, request_id=current_request_id()), exc.code
+
+
+@app.errorhandler(Exception)
+def _unhandled(exc):
+    """Everything else is ours: logged with its traceback, answered as a 500."""
+    if isinstance(exc, HTTPException):   # belt and braces: never turn a 404 into a 500
+        return _http_error(exc)
+    log.error("unhandled exception", exc_info=exc, extra={"fields": {"route": _route()}})
+    return jsonify(error="internal server error", status=500, request_id=current_request_id()), 500
+
+
 # ── storage ──────────────────────────────────────────────────────────────────
 def _db():
     import psycopg
@@ -118,12 +305,12 @@ def init_db():
                     "CREATE TABLE IF NOT EXISTS visits ("
                     "  id serial PRIMARY KEY, at timestamptz DEFAULT now())"
                 )
-            print(f"db ready after {attempt} attempt(s)", flush=True)
+            log.info("db ready", extra={"fields": {"attempts": attempt}})
             return True
         except Exception as exc:  # noqa: BLE001 — any driver error means "not yet"
-            print(f"db not ready ({attempt}/{DB_RETRIES}): {exc}", flush=True)
+            log.warning("db not ready", extra={"fields": {"attempt": attempt, "of": DB_RETRIES, "error": str(exc)[:300]}})
             time.sleep(1)
-    print("giving up on the database — /visits will answer 503", flush=True)
+    log.error("giving up on the database: /visits will answer 503")
     return False
 
 
@@ -205,7 +392,11 @@ def visits():
 @app.get("/cats")
 def cats():
     """The shop. Paged by a number the environment chose."""
-    page = max(1, int(request.args.get("page", "1")))
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except ValueError:
+        # ?page=abc is the caller's mistake: a 400, not an unhandled 500.
+        abort(400, description="page must be a whole number")
     start = (page - 1) * CATS_PER_PAGE
     return jsonify(
         greeting=CAT_GREETING,
@@ -217,15 +408,32 @@ def cats():
     )
 
 
+@app.get("/metrics")
+def metrics():
+    """Prometheus text format. Served to the platform through /metrics/<copy>;
+    the front door refuses anything under /<env>/metrics that came from the internet."""
+    return Response(generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
+
+
+def boom():
+    """A 500 on purpose, through the same handler a real bug would meet."""
+    raise RuntimeError("boom: a 500 served on purpose (ALLOW_BOOM=1)")
+
+
+if ALLOW_BOOM:
+    app.add_url_rule("/boom", view_func=boom, methods=["GET"])
+
+
 if __name__ == "__main__":
     if DATABASE_URL:
         init_db()
     port = int(os.environ.get("PORT", "8080"))
-    print(
-        f"catshop up on {port} env={APP_ENV} config={config_hash()} "
-        f"store={'postgres' if DATABASE_URL else COUNTER_FILE}",
-        flush=True,
-    )
+    log.info("catshop up", extra={"fields": {
+        "port": port, "config": config_hash(), "digest": IMAGE_DIGEST, "sha": GIT_SHA,
+        "store": "postgres" if DATABASE_URL else str(COUNTER_FILE),
+        "log_level": LOG_LEVEL, "boom": ALLOW_BOOM, "buckets": list(BUCKETS),
+    }})
     # Threaded, single process. One process is why a counter in memory is a
-    # counter, which matters the moment lab 6 adds one.
-    app.run(host="0.0.0.0", port=port, threaded=True)
+    # counter: with several worker processes each would count its own requests
+    # and /metrics would answer from whichever worker took the scrape.
+    app.run(host="0.0.0.0", port=port, threaded=True, request_handler=_QuietHandler)

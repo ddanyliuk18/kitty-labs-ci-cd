@@ -1,0 +1,27 @@
+# LOCAL rehearsal only. What the course platform does on the box, done on a
+# laptop against the lab-5 stack that Terraform applied here (prefix l6t, front
+# door on 127.0.0.1:18680).
+#
+# Four targets, one per copy, all on the ONE front door, separated by path, and
+# labelled HERE, by the scraper: student, env and copy are not taken from the
+# application (honor_labels stays false). The course box fetches
+# http://127.0.0.1:<port>/<env>/metrics/<copy>; this platform joins the edge's
+# network and fetches http://l6t-edge:80/<env>/metrics/<copy>. Both arrive at
+# the edge without X-Forwarded-For, which is what the edge lets through.
+#
+# 5 s here instead of the box's 30 s, so a change is visible in seconds.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 3s
+
+scrape_configs:
+  - job_name: catshop
+    static_configs:
+      - targets: ["l6t-edge:80"]
+        labels: {student: ddanyliuk18, env: integration, copy: "0", __metrics_path__: /integration/metrics/0}
+      - targets: ["l6t-edge:80"]
+        labels: {student: ddanyliuk18, env: integration, copy: "1", __metrics_path__: /integration/metrics/1}
+      - targets: ["l6t-edge:80"]
+        labels: {student: ddanyliuk18, env: prod, copy: "0", __metrics_path__: /prod/metrics/0}
+      - targets: ["l6t-edge:80"]
+        labels: {student: ddanyliuk18, env: prod, copy: "1", __metrics_path__: /prod/metrics/1}

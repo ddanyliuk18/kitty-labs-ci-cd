@@ -52,6 +52,10 @@ module "stack" {
   log_level     = "info"
   cats_per_page = 3
 
+  # Lab 6: no /boom here. A 500 on purpose is a test fixture, and prod is not
+  # where test fixtures live.
+  allow_boom = false
+
   cat_greeting = var.cat_greeting
   db_password  = var.db_password
   app_secret   = var.app_secret

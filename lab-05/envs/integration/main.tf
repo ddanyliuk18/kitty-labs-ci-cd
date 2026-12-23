@@ -52,6 +52,9 @@ module "stack" {
   log_level     = "debug"
   cats_per_page = 2
 
+  # Lab 6: /boom answers a 500 on purpose here.
+  allow_boom = true
+
   cat_greeting = var.cat_greeting
   db_password  = var.db_password
   app_secret   = var.app_secret

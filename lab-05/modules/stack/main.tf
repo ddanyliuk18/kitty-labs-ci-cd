@@ -46,6 +46,8 @@ locals {
     IMAGE_DIGEST  = local.digest
     DB_RETRIES    = "30"
     PORT          = "8080"
+    # lab 6: whether /boom (a 500 on purpose) exists in this environment
+    ALLOW_BOOM = var.allow_boom ? "1" : "0"
   }
 
   # ── bonus: the plan knows the hash before the deploy does ──────────────────
@@ -157,7 +159,11 @@ resource "random_id" "revision" {
 resource "docker_container" "app" {
   count = var.replicas
 
-  name     = "${local.prefix}-app-${count.index}-${random_id.revision.hex}"
+  # The revision in DECIMAL, not hex: the course's log reader finds the app
+  # containers by removing every name that looks like a database, a proxy or
+  # a front door, and a hex suffix such as "3fdb1c" contains "db". Digits only
+  # cannot spell anything.
+  name     = "${local.prefix}-app-${count.index}-${random_id.revision.dec}"
   image    = docker_image.app.image_id
   hostname = "${var.env}-app-${count.index}"
   restart  = "unless-stopped"
